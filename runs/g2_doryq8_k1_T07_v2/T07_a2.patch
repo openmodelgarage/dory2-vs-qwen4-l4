@@ -1,0 +1,62 @@
+fcace139a589ef8b62319cfa8dbc8382e7c3d4bf T07 attempt 2
+
+diff --git a/cafe/db.py b/cafe/db.py
+index 2607bb1..08d7eb3 100644
+--- a/cafe/db.py
++++ b/cafe/db.py
+@@ -65,3 +65,8 @@ class Database:
+                 if column not in cols:
+                     conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+             conn.execute("UPDATE orders SET taxable = subtotal WHERE taxable IS NULL")
++
++    def init_main_outlet(self) -> None:
++        with self.transaction() as conn:
++            conn.execute("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)", ("id", "1"))
++            conn.execute("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)", ("name", "Main"))
+diff --git a/cafe/main.py b/cafe/main.py
+index 47d4e34..1fe7400 100644
+--- a/cafe/main.py
++++ b/cafe/main.py
+@@ -15,6 +15,8 @@ def create_app(db_path: str = "cafe.db", clock: Clock | None = None) -> FastAPI:
+     app.state.db = Database(db_path)
+     app.state.db.init_schema()
+     app.state.clock = clock or SystemClock()
++    app.state.db.init_main_outlet()
++    app.state.db.init_schema()
+ 
+     @app.get("/health")
+     def health() -> dict:
+diff --git a/cafe/outlets.py b/cafe/outlets.py
+index bd91944..a03d3ee 100644
+--- a/cafe/outlets.py
++++ b/cafe/outlets.py
+@@ -1,5 +1,5 @@
+ """Outlets (T07). Each café has its own menu, stock and orders. Coupons are shared by all outlets."""
+-from fastapi import APIRouter, Body
++from fastapi import APIRouter, Body, Request
+ 
+ from .common import db, name_field
+ from .menu import add_routes, create_item, get_item, list_items, set_stock
+@@ -18,10 +18,19 @@ def list_outlets(request: Request):
+ def create_outlet(request: Request, payload: dict = Body(...)):
+     name = name_field(payload.get("name"))
+     with db(request).transaction() as conn:
+-        conn.execute("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)", ("id", "1"))
+-        conn.execute("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)", ("name", name))
+         cur = conn.execute("SELECT * FROM meta WHERE key = ?", ("id",)).fetchone()
+-        return {"id": int(cur["id"]), "name": cur["name"]}
++        if cur is None:
++            conn.execute("INSERT INTO meta (key, value) VALUES (?, ?)", ("id", "1"))
++            conn.execute("INSERT INTO meta (key, value) VALUES (?, ?)", ("name", name))
++            new_id, new_name = 1, name
++        else:
++            if not conn.execute("SELECT 1 FROM meta WHERE key = ?", ("name",)).fetchone():
++                conn.execute("INSERT INTO meta (key, value) VALUES (?, ?)", ("name", name))
++                new_id = int(conn.execute("SELECT COALESCE(MAX(id), 0) FROM meta").fetchone()[0]) + 1
++                new_name = name
++            else:
++                new_id, new_name = cur["id"], cur["name"]
++        return {"id": int(new_id), "name": new_name}
+ 
+ 
+ add_routes(router, "/outlets", list_outlets, ["GET"], 200)

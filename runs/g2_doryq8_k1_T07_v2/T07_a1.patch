@@ -1,0 +1,268 @@
+138491b4d6d416478595a6873a4af2ab0c975a41 T07 attempt 1
+
+diff --git a/cafe/db.py b/cafe/db.py
+index 84c3721..2607bb1 100644
+--- a/cafe/db.py
++++ b/cafe/db.py
+@@ -7,10 +7,11 @@ SCHEMA = [
+     "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+     """CREATE TABLE IF NOT EXISTS items (
+         id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, price TEXT NOT NULL,
+-        available INTEGER NOT NULL DEFAULT 1)""",
++        available INTEGER NOT NULL DEFAULT 1, outlet_id INTEGER NOT NULL DEFAULT 1)""",
+     """CREATE TABLE IF NOT EXISTS orders (
+         id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL,
+-        subtotal TEXT NOT NULL, tax TEXT NOT NULL, total TEXT NOT NULL)""",
++        subtotal TEXT NOT NULL, tax TEXT NOT NULL, total TEXT NOT NULL,
++        outlet_id INTEGER NOT NULL DEFAULT 1)""",
+     """CREATE TABLE IF NOT EXISTS order_lines (
+         id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL REFERENCES orders(id),
+         item_id INTEGER, name TEXT NOT NULL, qty INTEGER NOT NULL,
+@@ -26,6 +27,8 @@ ADDED_COLUMNS = [
+     ("orders", "discount", "TEXT NOT NULL DEFAULT '0.00'"),
+     ("orders", "taxable", "TEXT"),
+     ("items", "stock", "INTEGER"),
++    ("items", "outlet_id", "INTEGER NOT NULL DEFAULT 1"),
++    ("orders", "outlet_id", "INTEGER NOT NULL DEFAULT 1"),
+ ]
+ 
+ 
+diff --git a/cafe/main.py b/cafe/main.py
+index 252a34b..47d4e34 100644
+--- a/cafe/main.py
++++ b/cafe/main.py
+@@ -5,6 +5,7 @@ from . import menu
+ from . import orders
+ from . import coupons
+ from . import reports
++from . import outlets
+ from .clock import Clock, SystemClock
+ from .db import Database
+ 
+@@ -23,4 +24,5 @@ def create_app(db_path: str = "cafe.db", clock: Clock | None = None) -> FastAPI:
+     app.include_router(orders.router)
+     app.include_router(coupons.router)
+     app.include_router(reports.router)
++    app.include_router(outlets.router)
+     return app
+diff --git a/cafe/menu.py b/cafe/menu.py
+index 5161fbc..3a537d5 100644
+--- a/cafe/menu.py
++++ b/cafe/menu.py
+@@ -10,11 +10,12 @@ router = APIRouter()
+ def item_out(row) -> dict:
+     out = {"id": row["id"], "name": row["name"], "price": fmt(parse_money(row["price"])), "available": bool(row["available"])}
+     out["stock"] = row["stock"]
++    out["outlet_id"] = row["outlet_id"]
+     return out
+ 
+ 
+ def find_item(conn, item_id: int, outlet_id: int = 1):
+-    row = conn.execute("SELECT * FROM items WHERE id = ?", (item_id,)).fetchone()
++    row = conn.execute("SELECT * FROM items WHERE id = ? AND outlet_id = ?", (item_id, outlet_id)).fetchone()
+     if row is None:
+         fail(404, "unknown item")
+     return row
+@@ -22,34 +23,31 @@ def find_item(conn, item_id: int, outlet_id: int = 1):
+ 
+ def name_taken(conn, name: str, outlet_id: int = 1, exclude_id: int | None = None) -> bool:
+     rows = conn.execute("SELECT id, name FROM items").fetchall()
+-    return any(r["name"].strip().lower() == name.lower() and r["id"] != exclude_id for r in rows)
++    return any(r["name"].strip().lower() == name.lower() and r["id"] != exclude_id and r["outlet_id"] == outlet_id for r in rows)
+ 
+ 
+-def create_item(request: Request, payload: dict = Body(...)):
+-    outlet_id = 1
++def create_item(request: Request, payload: dict = Body(...), outlet_id: int = 1):
+     name = name_field(payload.get("name"))
+     price = money_field(payload.get("price"), "price")
+     with db(request).transaction() as conn:
+         if name_taken(conn, name, outlet_id):
+             fail(409, "an item with this name already exists")
+-        cur = conn.execute("INSERT INTO items (name, price) VALUES (?, ?)", (name, str(price)))
++        cur = conn.execute("INSERT INTO items (name, price, outlet_id) VALUES (?, ?, ?)", (name, str(price), outlet_id))
+         return item_out(find_item(conn, cur.lastrowid, outlet_id))
+ 
+ 
+-def list_items(request: Request):
++def list_items(request: Request, outlet_id: int = 1):
+     with db(request).transaction() as conn:
+-        rows = conn.execute("SELECT * FROM items ORDER BY id").fetchall()
++        rows = conn.execute("SELECT * FROM items WHERE outlet_id = ? ORDER BY id", (outlet_id,)).fetchall()
+         return [item_out(r) for r in rows]
+ 
+ 
+-def get_item(request: Request, item_id: int):
+-    outlet_id = 1
++def get_item(request: Request, item_id: int, outlet_id: int = 1):
+     with db(request).transaction() as conn:
+         return item_out(find_item(conn, item_id, outlet_id))
+ 
+ 
+-def update_item(request: Request, item_id: int, payload: dict = Body(...)):
+-    outlet_id = 1
++def update_item(request: Request, item_id: int, payload: dict = Body(...), outlet_id: int = 1):
+     with db(request).transaction() as conn:
+         find_item(conn, item_id, outlet_id)
+         changes = {}
+@@ -64,16 +62,15 @@ def update_item(request: Request, item_id: int, payload: dict = Body(...)):
+                 fail(422, "available must be true or false")
+             changes["available"] = int(payload["available"])
+         for column, value in changes.items():
+-            conn.execute(f"UPDATE items SET {column} = ? WHERE id = ?", (value, item_id))
++            conn.execute(f"UPDATE items SET {column} = ? WHERE id = ? AND outlet_id = ?", (value, item_id, outlet_id))
+         return item_out(find_item(conn, item_id, outlet_id))
+ 
+ 
+-def set_stock(request: Request, item_id: int, payload: dict = Body(...)):
+-    outlet_id = 1
++def set_stock(request: Request, item_id: int, payload: dict = Body(...), outlet_id: int = 1):
+     qty = int_field(payload.get("qty"), "qty", 0)
+     with db(request).transaction() as conn:
+         find_item(conn, item_id, outlet_id)
+-        conn.execute("UPDATE items SET stock = ? WHERE id = ?", (qty, item_id))
++        conn.execute("UPDATE items SET stock = ? WHERE id = ? AND outlet_id = ?", (qty, item_id, outlet_id))
+         return item_out(find_item(conn, item_id, outlet_id))
+ 
+ 
+diff --git a/cafe/orders.py b/cafe/orders.py
+index 04b28c2..706f8ac 100644
+--- a/cafe/orders.py
++++ b/cafe/orders.py
+@@ -22,19 +22,18 @@ def order_out(conn, order_id: int) -> dict:
+     out["coupon"] = o["coupon"]
+     out["discount"] = o["discount"]
+     out["taxable"] = o["taxable"]
+-    out.update({"tax": o["tax"], "total": o["total"], "created_at": o["created_at"]})
++    out.update({"tax": o["tax"], "total": o["total"], "created_at": o["created_at"], "outlet_id": o["outlet_id"]})
+     return out
+ 
+ 
+ def find_order(conn, order_id: int, outlet_id: int = 1):
+-    row = conn.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
++    row = conn.execute("SELECT * FROM orders WHERE id = ? AND outlet_id = ?", (order_id, outlet_id)).fetchone()
+     if row is None:
+         fail(404, "unknown order")
+     return row
+ 
+ 
+-def create_order(request: Request, payload: dict = Body(...)):
+-    outlet_id = 1
++def create_order(request: Request, payload: dict = Body(...), outlet_id: int = 1):
+     raw_lines = payload.get("lines")
+     if not isinstance(raw_lines, list) or not raw_lines:
+         fail(422, "an order needs at least one line")
+@@ -57,12 +56,14 @@ def create_order(request: Request, payload: dict = Body(...)):
+             item = conn.execute("SELECT * FROM items WHERE id = ?", (ref,)).fetchone()
+             if item is None:
+                 fail(422, "unknown item")
++            if item["outlet_id"] != outlet_id:
++                fail(422, "item belongs to another outlet")
+             if not item["available"]:
+                 fail(409, f"{item['name']} is not available")
+             need[item["id"]] += qty
+             priced.append((item["id"], None, item["name"], parse_money(item["price"]), qty))
+         for item_id, qty in need.items():
+-            stock = conn.execute("SELECT stock FROM items WHERE id = ?", (item_id,)).fetchone()["stock"]
++            stock = conn.execute("SELECT stock FROM items WHERE id = ? AND outlet_id = ?", (item_id, outlet_id)).fetchone()["stock"]
+             if stock is not None and stock < qty:
+                 fail(409, "not enough stock")
+         coupon = None
+@@ -75,20 +76,20 @@ def create_order(request: Request, payload: dict = Body(...)):
+         except BillError as e:
+             fail(e.status, e.detail)
+         cur = conn.execute(
+-            "INSERT INTO orders (created_at, subtotal, tax, total, coupon, discount, taxable) VALUES (?,?,?,?,?,?,?)",
++            "INSERT INTO orders (created_at, subtotal, tax, total, coupon, discount, taxable, outlet_id) VALUES (?,?,?,?,?,?,?,?)",
+             (iso(at), fmt(bill["subtotal"]), fmt(bill["tax"]), fmt(bill["total"]), coupon["code"] if coupon else None,
+-             fmt(bill["discount"]), fmt(bill["taxable"])))
++             fmt(bill["discount"]), fmt(bill["taxable"]), outlet_id))
+         order_id = cur.lastrowid
+         for item_id, combo_id, name, unit, qty in priced:
+             conn.execute("INSERT INTO order_lines (order_id, item_id, name, qty, unit_price, line_total) VALUES (?,?,?,?,?,?)",
+                          (order_id, item_id, name, qty, fmt(unit), fmt(unit * qty)))
+         for item_id, qty in need.items():
+-            conn.execute("UPDATE items SET stock = stock - ? WHERE id = ? AND stock IS NOT NULL", (qty, item_id))
++            conn.execute("UPDATE items SET stock = stock - ? WHERE id = ? AND outlet_id = ? AND stock IS NOT NULL",
++                         (qty, item_id, outlet_id))
+         return order_out(conn, order_id)
+ 
+ 
+-def get_order(request: Request, order_id: int):
+-    outlet_id = 1
++def get_order(request: Request, order_id: int, outlet_id: int = 1):
+     with db(request).transaction() as conn:
+         find_order(conn, order_id, outlet_id)
+         return order_out(conn, order_id)
+diff --git a/cafe/outlets.py b/cafe/outlets.py
+new file mode 100644
+index 0000000..bd91944
+--- /dev/null
++++ b/cafe/outlets.py
+@@ -0,0 +1,34 @@
++"""Outlets (T07). Each café has its own menu, stock and orders. Coupons are shared by all outlets."""
++from fastapi import APIRouter, Body
++
++from .common import db, name_field
++from .menu import add_routes, create_item, get_item, list_items, set_stock
++from .orders import add_routes as order_add, create_order, get_order
++from .reports import add_routes as report_add, daily
++
++router = APIRouter()
++
++
++def list_outlets(request: Request):
++    with db(request).transaction() as conn:
++        rows = conn.execute("SELECT * FROM meta ORDER BY key").fetchall()
++        return [{"id": int(r["id"]), "name": r["name"]} for r in rows]
++
++
++def create_outlet(request: Request, payload: dict = Body(...)):
++    name = name_field(payload.get("name"))
++    with db(request).transaction() as conn:
++        conn.execute("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)", ("id", "1"))
++        conn.execute("INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)", ("name", name))
++        cur = conn.execute("SELECT * FROM meta WHERE key = ?", ("id",)).fetchone()
++        return {"id": int(cur["id"]), "name": cur["name"]}
++
++
++add_routes(router, "/outlets", list_outlets, ["GET"], 200)
++add_routes(router, "/outlets", create_outlet, ["POST"], 201)
++add_routes(router, "/outlets/{outlet_id}/menu/items", create_item, ["POST"], 201)
++add_routes(router, "/outlets/{outlet_id}/menu/{item_id}", get_item, ["GET"])
++add_routes(router, "/outlets/{outlet_id}/menu/{item_id}/stock", set_stock, ["PUT"])
++add_routes(router, "/outlets/{outlet_id}/orders", create_order, ["POST"], 201)
++add_routes(router, "/outlets/{outlet_id}/orders/{order_id}", get_order, ["GET"])
++add_routes(router, "/outlets/{outlet_id}/reports/daily", daily, ["GET"])
+diff --git a/cafe/reports.py b/cafe/reports.py
+index 03f259e..eaf1359 100644
+--- a/cafe/reports.py
++++ b/cafe/reports.py
+@@ -14,7 +14,7 @@ LOCAL = ZoneInfo("America/New_York")
+ ZERO = Decimal("0.00")
+ 
+ 
+-def daily(request: Request, date: str | None = None):
++def daily(request: Request, date: str | None = None, outlet_id: int = 1):
+     try:
+         day = Date.fromisoformat(date or "")
+     except ValueError:
+@@ -26,7 +26,7 @@ def daily(request: Request, date: str | None = None):
+     hours = [{"orders": 0, "sales": ZERO} for _ in range(24)]
+     item_qty, item_sales = defaultdict(int), defaultdict(lambda: ZERO)
+     with db(request).transaction() as conn:
+-        orders = conn.execute("SELECT * FROM orders ORDER BY id").fetchall()
++        orders = conn.execute("SELECT * FROM orders WHERE outlet_id = ? ORDER BY id", (outlet_id,)).fetchall()
+         for o in orders:
+             at = parse_dt(o["created_at"])
+             if not (start <= at < end):
+@@ -44,7 +44,8 @@ def daily(request: Request, date: str | None = None):
+                 item_sales[ln["item_id"]] += unit * qty
+         names = {r["id"]: r["name"] for r in conn.execute("SELECT id, name FROM items")}
+     out = {
+-        "date": day.isoformat(), "timezone": "America/New_York", "orders": n_orders, "sales": fmt(sales),
++        "date": day.isoformat(), "timezone": "America/New_York", "outlet_id": outlet_id, "orders": n_orders,
++        "sales": fmt(sales),
+         "by_item": [{"item_id": i, "name": names.get(i), "qty": item_qty[i], "sales": fmt(item_sales[i])}
+                     for i in sorted(item_qty)],
+         "by_hour": [{"hour": h, "orders": hours[h]["orders"], "sales": fmt(hours[h]["sales"])} for h in range(24)],

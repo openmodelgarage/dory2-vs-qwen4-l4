@@ -1,0 +1,135 @@
+{
+ "frozen_at": "2026-12-25 10:41:49",
+ "plan": "C",
+ "frozen_repo_commit": "70337c462c53a40415eeb6efd6e6e3c84a099bdc",
+ "hidden_tests_freeze_sha256": "af142795eb8f94900eb8b003a9c16d394fd218799ad3313c2066db357460a3ea",
+ "tickets": {
+  "T06": {
+   "category": "Easy to medium baseline",
+   "why": "All 3 hosted models passed it first try, median 14.5K output tokens",
+   "start_state": "T05",
+   "start_state_files_sha256": "f7afecc6a4a8d67e7e9e77f0a8c7e3e992046de460c8a404ee5049ceb1dde585",
+   "start_state_note": "built by reference_solution/build.py at the frozen commit; not tracked in git, so pinned by content",
+   "hidden_tests": 12,
+   "earlier_tests_checked_for_regressions": 82,
+   "hidden_tests_already_passing_before_work": 0,
+   "ticket_sha256": "58776c020de6db5fb63982e25da2ccc8c18a022960017f7603b5272476d51c89",
+   "overlay_equals_frozen": true
+  },
+  "T05": {
+   "category": "Arithmetic / rounding",
+   "why": "Tax rounding bug that only shows on large bills; median 16.2K",
+   "start_state": "T04",
+   "start_state_files_sha256": "d081b820d33f35da86a8bcd082667c5cde64b101804111d59d65cf45e9c49cf6",
+   "start_state_note": "built by reference_solution/build.py at the frozen commit; not tracked in git, so pinned by content",
+   "hidden_tests": 11,
+   "earlier_tests_checked_for_regressions": 71,
+   "hidden_tests_already_passing_before_work": 2,
+   "ticket_sha256": "ef4329389fc9c31619b75b5a6a8c49537a5d772c264c343fd34c1e9e367d3d65",
+   "overlay_equals_frozen": true
+  },
+  "T07": {
+   "category": "Difficult multi-file integration",
+   "why": "Second outlet across menu, stock, orders and reports, plus upgrade of old database files; median 40.0K",
+   "start_state": "T06",
+   "start_state_files_sha256": "521b32f0de4aac4c7f03b5a51d03f759b26c2f8047de1b7e2a45c7d15a57c918",
+   "start_state_note": "built by reference_solution/build.py at the frozen commit; not tracked in git, so pinned by content",
+   "hidden_tests": 10,
+   "earlier_tests_checked_for_regressions": 94,
+   "hidden_tests_already_passing_before_work": 0,
+   "ticket_sha256": "f013ea2bfaa7cbf66cf17b15d0465289afe1f0d9626a0ece0b17c86efd0c4d08",
+   "overlay_equals_frozen": true
+  },
+  "T09": {
+   "category": "Complex business logic",
+   "why": "Split payments and refunds that reprice what the customer keeps; one hosted model failed both attempts; median 32.7K",
+   "start_state": "T08",
+   "start_state_files_sha256": "c672fdb0ed528e42db1b613bd26a416f8de4c785b35dceb6cbc79f724afb8853",
+   "start_state_note": "built by reference_solution/build.py at the frozen commit; not tracked in git, so pinned by content",
+   "hidden_tests": 15,
+   "earlier_tests_checked_for_regressions": 118,
+   "hidden_tests_already_passing_before_work": 0,
+   "ticket_sha256": "ef31d7744ab4d8f78f9028f5f671c645d11e2bf3674c03167c746668df867501",
+   "overlay_equals_frozen": true
+  },
+  "T10": {
+   "category": "Concurrency / state management",
+   "why": "Idempotent payments and race-free stock; two hosted models needed the retry; median 87.0K",
+   "start_state": "T09",
+   "start_state_files_sha256": "419a9ca623797e82b6f89971d539718b8acb91e4930bb6dbd1744d58ad377393",
+   "start_state_note": "built by reference_solution/build.py at the frozen commit; not tracked in git, so pinned by content",
+   "hidden_tests": 9,
+   "earlier_tests_checked_for_regressions": 133,
+   "hidden_tests_already_passing_before_work": 1,
+   "ticket_sha256": "1e65d2bd451a43ba48bebd20b40998eb0032598ee82b447f1f45857d2b86e148",
+   "overlay_equals_frozen": true
+  }
+ },
+ "configs": {
+  "qwen4": "Qwen4-35B-A3B UD-IQ4_XS, KV q8_0, engram table mmap on CPU/SSD",
+  "doryq8_k1": "Dory 2.0 4B Q8_0 (own conversion from official BF16), 1 loop, KV f16",
+  "doryq8_k4": "same, 4 loops",
+  "doryq8_k2": "same, 2 loops, DIAGNOSTIC only, max 3 divergence tickets"
+ },
+ "models_sha256": {
+  "dory-q8_0.gguf": "c5f6be4a45e96e4a5758106b64342e18b649c0efa93988195b343b349764572f",
+  "dory-bf16.gguf (source)": "9cbc59e3100d768affe4372fb0cc5cbc2ed28c3e19529171aadd254f344ccd17",
+  "qwen4 part 1": "9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832",
+  "qwen4 part 2 (engram)": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+ },
+ "llama_cpp": "957aeb2e512bf105175ef5992d61d4e1842c9755",
+ "sampling": "temperature 1.0, top_p 0.95, min_p 0, repeat penalty 1; top_k 20 (Qwen4) / off (Dory); no fixed seed",
+ "context": 131072,
+ "images": {
+  "omg-agent:dev": "sha256:b9a49ce95df2b43437fc44002aefb06824840955500770a394c5a51feb959224",
+  "omg-proxy:dev": "sha256:c204b6f077c63e98bf4526355b8b18eb2b9ca554c9c99401d262e7f02c3f4448"
+ },
+ "attempt_policy": "2 attempts per ticket; the second continues in the same workspace and gets the failing hidden-check messages (original RETRY_PROMPT). Each ticket starts from the reference solution of the ticket before it. An attempt that hits a limit counts as failed even if its tests pass (original rule).",
+ "limits": {
+  "output_tokens_per_attempt": 40000,
+  "wall_s": 3600,
+  "no_progress_s": 600,
+  "uncached_tokens_per_attempt (original)": 400000,
+  "soft_review_rs": 180,
+  "hard_ceiling_rs": 240,
+  "worst_case_per_attempt_s": 4260,
+  "rate_rs_per_h": 27.54,
+  "spot_only": true
+ },
+ "no_progress_definition": "no finished request and no change in the server slot state for 600 s",
+ "order": "T06 (K1, K4), quality gate, T06 on qwen4, then T05, T07, T09, T10 each on qwen4, K1, K4; then K2",
+ "quality_gate": "FAIL if: broken tool calls > max(2, 10%) in an attempt; any HTTP error; any regression in the final T06 result; K4 does not pass T06 within 2 attempts; K1 final below 11/12 (its BF16 score); model fails to load; not all layers on GPU",
+ "qwen4_T06": "re-run in Gate 2: the harness moved from the laptop to a CPU VM, so the Gate 1 result (12/12 first try, 244 s) is kept as historical only",
+ "harness_host": "JarvisLabs CPU VM dory-harness, 4 vCPU 16 GB, IN2, Ubuntu 24.04; the laptop was blocked by another job on 2026-12-25 10:28. No attempt had run before the move. Agent, proxy and grading containers run here one at a time; laptop does resume/pause, backups and frozen-repo checks.",
+ "divergence_rule": "configs differ in first pass, final pass, hidden tests passed, regressions or timeout/cap status; ranked by final pass/fail disagreement, then hidden-test spread; no K2 once Rs 180 is used",
+ "harness_files_sha256": {
+  "harness/orchestrator/gate2.py": "9c8b3bdcac31689d3d3a6cb50e1f9ec07801473fa2d337afbe65adeedac4f106",
+  "harness/orchestrator/marathon.py": "c3265009100c29e0b7bbb470c60f2750caf981627b5cda2d04271247ddd31735",
+  "harness/orchestrator/evaluate.py": "0dc2c404a613138696b446dfd78812a9e3ad54734a9415ec432e02dce9e4c305",
+  "harness/orchestrator/scoring.py": "8c88c422b9f029c95a3209e04989cf4239b38ac0ee515e3f89c109ae240d8e13",
+  "harness/orchestrator/freeze.py": "927da4fc1be1b0b9c132f1f3ceee51500b8040e98470205a3ac8df91f77ef8b8",
+  "harness/orchestrator/dockerenv.py": "01213f48d46b9ed4da5f11a6689b7a718625ac01dfe1fd6e56d55c8fb21dc72f",
+  "harness/proxy/app.py": "672a3044993cf8ea3a4da9e7e65fc0b77a6ca389933962bf0aacc627fcb00d1a",
+  "harness/config/models.yaml": "13afb7ac5e5b7af5322b61155bcff76e6e8fbd72db69bb49cfe58acd83a74005",
+  "harness/config/opencode.local.json": "cda55996e76c28a63f7fb1ee5de7f087915301e36d24d696f299116fa2767896",
+  "remote/serve.sh": "ec062bb9250d808743603276bc86f64d0b7ca582a77494f3a3195a7819ed69e1",
+  "remote/engram.py": "0bd8f3198f0cf0b2713ec93b0184d190ee37fddcdc170ffd0b97182072423c72",
+  "remote/deadman.sh": "d34ae110323084810809662cdef853e9cb0adde6337d1e920edd664b1cc11344",
+  "up.sh": "ad02049ccf576e0e8b6c62af52595ebda4570df4617276cc2b4cd7993d2e35f0",
+  "down.sh": "5a4e13bb4202d73d63b9c87c91d92ffade6ebcfb50d54a81d474c41d8ce7aadf",
+  "guard.py": "16ded97fd9a55f51c563127b853a5d865cf19de7b8122d00c1a6f7f1728bc488",
+  "broker.sh": "37aae382fe8e51390f4616f3a47fd331bebd89b4be44d5ffcf334cf014972661",
+  "vm/s.sh": "d08aa491b856846910bc2ba6546446f9fa86f485bf18c7e356306f94cfc24ca5",
+  "vm/connect.sh": "4b9b73de03b4cdb57b58c9698b52e83cd1a0fd9e6617b2fb5a07be7f90b11e0a",
+  "vm/preflight.sh": "c8278a1fe9696cc3482c1ce71af5d85eba48c1aea01f9e0fe64143674888d7cf",
+  "vm/gate2.sh": "d4d8f115c7712172d4c096ed3ca77d46673e9799059e80a36050afba49162387"
+ },
+ "identical_to_frozen_repo": {
+  "orchestrator/marathon.py": true,
+  "orchestrator/evaluate.py": true,
+  "orchestrator/scoring.py": true,
+  "proxy/app.py": false,
+  "orchestrator/dockerenv.py": false
+ },
+ "baseline_medians_source": "runs/run1 and runs/run1b of the original hosted-model benchmark"
+}

@@ -1,0 +1,231 @@
+80339fe0462d944056e283b2e32eed6ed16b85dd T07 attempt 2
+
+diff --git a/NOTES.md b/NOTES.md
+new file mode 100644
+index 0000000..6229a93
+--- /dev/null
++++ b/NOTES.md
+@@ -0,0 +1,22 @@
++# Notes
++
++## T07 (second café / outlets) — completed 2026-12-25
++A previous session left T07 half-done: `cafe/outlets.py`, the outlets table and the per-outlet menu routes
++existed, but the app was broken. What I fixed:
++
++- `cafe/main.py`: the outlets router was never included -> `POST/GET /outlets` 404'd (cause of the hidden
++  `KeyError: 'id'` / `KeyError: 0` failures). Now `app.include_router(outlets.router)`.
++- `cafe/orders.py`: added outlet support — orders carry `outlet_id` (in the response too); item lookup is
++  filtered by outlet so mixing outlets (or ordering another outlet's item via the old route) is **422**;
++  `find_order` filters by outlet so wrong-outlet lookups are **404**; new routes
++  `POST /outlets/{id}/orders` (201) and `GET /outlets/{id}/orders/{id}`; old routes mean outlet 1.
++  `require_outlet` runs first inside the transaction so any request to an unknown outlet is 404.
++- `cafe/reports.py`: `_daily(request, outlet_id, date)` filters `orders.outlet_id`; outlet check happens
++  before date validation (unknown outlet -> 404 even without/with bad date); added
++  `GET /outlets/{id}/reports/daily`; old `/reports/daily` = outlet 1.
++- `cafe/db.py` migration was already fine (outlets table, outlet_id columns via ADDED_COLUMNS, backfill to
++  outlet 1, outlet 1 "Main" inserted). Verified upgrade from both a T06-era schema and a minimal T02-era
++  schema: data kept, `GET /orders/1` has `total`, new orders/reports/per-outlet routes work on the upgraded DB.
++
++Verified with a throwaway repro suite mirroring the 9 hidden checks (all passed, then deleted) plus the
++repo suite (`python -m pytest -q`, 16 tests). Coupons stay shared (no outlet column) — intended per T07.
+\ No newline at end of file
+diff --git a/cafe/main.py b/cafe/main.py
+index 252a34b..47d4e34 100644
+--- a/cafe/main.py
++++ b/cafe/main.py
+@@ -5,6 +5,7 @@ from . import menu
+ from . import orders
+ from . import coupons
+ from . import reports
++from . import outlets
+ from .clock import Clock, SystemClock
+ from .db import Database
+ 
+@@ -23,4 +24,5 @@ def create_app(db_path: str = "cafe.db", clock: Clock | None = None) -> FastAPI:
+     app.include_router(orders.router)
+     app.include_router(coupons.router)
+     app.include_router(reports.router)
++    app.include_router(outlets.router)
+     return app
+diff --git a/cafe/orders.py b/cafe/orders.py
+index 04b28c2..c8a0e01 100644
+--- a/cafe/orders.py
++++ b/cafe/orders.py
+@@ -5,7 +5,7 @@ from decimal import Decimal
+ from fastapi import APIRouter, Body, Request
+ 
+ from .billing import BillError, compute
+-from .common import add_routes, db, fail, int_field, iso, now
++from .common import add_routes, db, fail, int_field, iso, now, require_outlet
+ from .money import fmt, parse_money
+ 
+ router = APIRouter()
+@@ -18,7 +18,7 @@ def order_out(conn, order_id: int) -> dict:
+         line = {"item_id": ln["item_id"], "name": ln["name"], "qty": ln["qty"],
+                 "unit_price": ln["unit_price"], "line_total": ln["line_total"]}
+         lines.append(line)
+-    out = {"id": o["id"], "lines": lines, "subtotal": o["subtotal"]}
++    out = {"id": o["id"], "outlet_id": o["outlet_id"], "lines": lines, "subtotal": o["subtotal"]}
+     out["coupon"] = o["coupon"]
+     out["discount"] = o["discount"]
+     out["taxable"] = o["taxable"]
+@@ -27,40 +27,40 @@ def order_out(conn, order_id: int) -> dict:
+ 
+ 
+ def find_order(conn, order_id: int, outlet_id: int = 1):
+-    row = conn.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
++    row = conn.execute("SELECT * FROM orders WHERE id = ? AND outlet_id = ?", (order_id, outlet_id)).fetchone()
+     if row is None:
+         fail(404, "unknown order")
+     return row
+ 
+ 
+-def create_order(request: Request, payload: dict = Body(...)):
+-    outlet_id = 1
++def _create_order(request: Request, outlet_id: int, payload: dict) -> dict:
+     raw_lines = payload.get("lines")
+     if not isinstance(raw_lines, list) or not raw_lines:
+         fail(422, "an order needs at least one line")
+-    wanted = []  # (kind, id, qty)
++    wanted = []  # (item_id, qty)
+     for ln in raw_lines:
+         if not isinstance(ln, dict):
+             fail(422, "bad line")
+         qty = int_field(ln.get("qty"), "qty", 1)
+-        wanted.append(("item", ln.get("item_id"), qty))
++        wanted.append((ln.get("item_id"), qty))
+     code = payload.get("coupon")
+     if code is not None and not isinstance(code, str):
+         fail(422, "coupon must be a code")
+     with db(request).transaction() as conn:
++        require_outlet(conn, outlet_id)
+         at = now(request)
+-        priced = []   # (item_id, combo_id, name, unit_price, qty)
++        priced = []   # (item_id, name, unit_price, qty)
+         need = defaultdict(int)   # item_id -> qty taken from stock
+-        for kind, ref, qty in wanted:
++        for ref, qty in wanted:
+             if isinstance(ref, bool) or not isinstance(ref, int):
+                 fail(422, "unknown item")
+-            item = conn.execute("SELECT * FROM items WHERE id = ?", (ref,)).fetchone()
++            item = conn.execute("SELECT * FROM items WHERE id = ? AND outlet_id = ?", (ref, outlet_id)).fetchone()
+             if item is None:
+                 fail(422, "unknown item")
+             if not item["available"]:
+                 fail(409, f"{item['name']} is not available")
+             need[item["id"]] += qty
+-            priced.append((item["id"], None, item["name"], parse_money(item["price"]), qty))
++            priced.append((item["id"], item["name"], parse_money(item["price"]), qty))
+         for item_id, qty in need.items():
+             stock = conn.execute("SELECT stock FROM items WHERE id = ?", (item_id,)).fetchone()["stock"]
+             if stock is not None and stock < qty:
+@@ -71,15 +71,16 @@ def create_order(request: Request, payload: dict = Body(...)):
+             if coupon is None:
+                 fail(409, "unknown coupon")
+         try:
+-            bill = compute([(unit, qty) for _, _, _, unit, qty in priced], coupon, at)
++            bill = compute([(unit, qty) for _, _, unit, qty in priced], coupon, at)
+         except BillError as e:
+             fail(e.status, e.detail)
+         cur = conn.execute(
+-            "INSERT INTO orders (created_at, subtotal, tax, total, coupon, discount, taxable) VALUES (?,?,?,?,?,?,?)",
++            "INSERT INTO orders (created_at, subtotal, tax, total, coupon, discount, taxable, outlet_id) "
++            "VALUES (?,?,?,?,?,?,?,?)",
+             (iso(at), fmt(bill["subtotal"]), fmt(bill["tax"]), fmt(bill["total"]), coupon["code"] if coupon else None,
+-             fmt(bill["discount"]), fmt(bill["taxable"])))
++             fmt(bill["discount"]), fmt(bill["taxable"]), outlet_id))
+         order_id = cur.lastrowid
+-        for item_id, combo_id, name, unit, qty in priced:
++        for item_id, name, unit, qty in priced:
+             conn.execute("INSERT INTO order_lines (order_id, item_id, name, qty, unit_price, line_total) VALUES (?,?,?,?,?,?)",
+                          (order_id, item_id, name, qty, fmt(unit), fmt(unit * qty)))
+         for item_id, qty in need.items():
+@@ -87,8 +88,21 @@ def create_order(request: Request, payload: dict = Body(...)):
+         return order_out(conn, order_id)
+ 
+ 
++def create_order(request: Request, payload: dict = Body(...)):
++    return _create_order(request, 1, payload)
++
++
+ def get_order(request: Request, order_id: int):
+-    outlet_id = 1
++    with db(request).transaction() as conn:
++        find_order(conn, order_id, 1)
++        return order_out(conn, order_id)
++
++
++def create_order_outlet(request: Request, outlet_id: int, payload: dict = Body(...)):
++    return _create_order(request, outlet_id, payload)
++
++
++def get_order_outlet(request: Request, outlet_id: int, order_id: int):
+     with db(request).transaction() as conn:
+         find_order(conn, order_id, outlet_id)
+         return order_out(conn, order_id)
+@@ -96,3 +110,5 @@ def get_order(request: Request, order_id: int):
+ 
+ add_routes(router, "/orders", create_order, ["POST"], 201)
+ add_routes(router, "/orders/{order_id}", get_order, ["GET"])
++add_routes(router, "/outlets/{outlet_id}/orders", create_order_outlet, ["POST"], 201)
++add_routes(router, "/outlets/{outlet_id}/orders/{order_id}", get_order_outlet, ["GET"])
+diff --git a/cafe/reports.py b/cafe/reports.py
+index 03f259e..dd63b84 100644
+--- a/cafe/reports.py
++++ b/cafe/reports.py
+@@ -6,7 +6,7 @@ from decimal import Decimal
+ 
+ from fastapi import APIRouter, Request
+ 
+-from .common import add_routes, db, fail, parse_dt
++from .common import add_routes, db, fail, parse_dt, require_outlet
+ from .money import fmt, parse_money
+ 
+ router = APIRouter()
+@@ -14,19 +14,20 @@ LOCAL = ZoneInfo("America/New_York")
+ ZERO = Decimal("0.00")
+ 
+ 
+-def daily(request: Request, date: str | None = None):
+-    try:
+-        day = Date.fromisoformat(date or "")
+-    except ValueError:
+-        fail(422, "date must be YYYY-MM-DD")
+-    start = datetime.combine(day, time(0), LOCAL)
+-    end = start + timedelta(days=1)
+-    n_orders = 0
+-    sales = ZERO
+-    hours = [{"orders": 0, "sales": ZERO} for _ in range(24)]
+-    item_qty, item_sales = defaultdict(int), defaultdict(lambda: ZERO)
++def _daily(request: Request, outlet_id: int, date: str | None = None):
+     with db(request).transaction() as conn:
+-        orders = conn.execute("SELECT * FROM orders ORDER BY id").fetchall()
++        require_outlet(conn, outlet_id)
++        try:
++            day = Date.fromisoformat(date or "")
++        except ValueError:
++            fail(422, "date must be YYYY-MM-DD")
++        start = datetime.combine(day, time(0), LOCAL)
++        end = start + timedelta(days=1)
++        n_orders = 0
++        sales = ZERO
++        hours = [{"orders": 0, "sales": ZERO} for _ in range(24)]
++        item_qty, item_sales = defaultdict(int), defaultdict(lambda: ZERO)
++        orders = conn.execute("SELECT * FROM orders WHERE outlet_id = ? ORDER BY id", (outlet_id,)).fetchall()
+         for o in orders:
+             at = parse_dt(o["created_at"])
+             if not (start <= at < end):
+@@ -52,4 +53,13 @@ def daily(request: Request, date: str | None = None):
+     return out
+ 
+ 
++def daily(request: Request, date: str | None = None):
++    return _daily(request, 1, date)
++
++
++def daily_outlet(request: Request, outlet_id: int, date: str | None = None):
++    return _daily(request, outlet_id, date)
++
++
+ add_routes(router, "/reports/daily", daily, ["GET"])
++add_routes(router, "/outlets/{outlet_id}/reports/daily", daily_outlet, ["GET"])

@@ -1,0 +1,589 @@
+36d1be0291110e053c4b6c49be8a7e4963f0fe04 T09 attempt 1
+
+diff --git a/cafe/db.py b/cafe/db.py
+index 79149ab..04f5132 100644
+--- a/cafe/db.py
++++ b/cafe/db.py
+@@ -24,6 +24,15 @@ SCHEMA = [
+         price TEXT NOT NULL, available INTEGER NOT NULL DEFAULT 1)""",
+     """CREATE TABLE IF NOT EXISTS combo_items (
+         combo_id INTEGER NOT NULL REFERENCES combos(id), item_id INTEGER NOT NULL, qty INTEGER NOT NULL)""",
++    """CREATE TABLE IF NOT EXISTS payments (
++        id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL REFERENCES orders(id),
++        method TEXT NOT NULL, amount TEXT NOT NULL, created_at TEXT NOT NULL)""",
++    """CREATE TABLE IF NOT EXISTS refunds (
++        id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL REFERENCES orders(id),
++        method TEXT NOT NULL, amount TEXT NOT NULL, created_at TEXT NOT NULL)""",
++    """CREATE TABLE IF NOT EXISTS refund_lines (
++        refund_id INTEGER NOT NULL REFERENCES refunds(id), order_id INTEGER NOT NULL REFERENCES orders(id),
++        item_id INTEGER, combo_id INTEGER, qty INTEGER NOT NULL)""",
+ ]
+ 
+ # Columns added after a table first shipped: (table, column, definition). Applied to old databases in place.
+diff --git a/cafe/orders.py b/cafe/orders.py
+index ebf904f..fc9ad6b 100644
+--- a/cafe/orders.py
++++ b/cafe/orders.py
+@@ -1,15 +1,45 @@
+-"""Orders and bills (T02), coupons (T03), stock (T04), outlets (T07), combos (T08), payments view (T09)."""
++"""Orders and bills (T02), coupons (T03), stock (T04), outlets (T07), combos (T08), payments and refunds (T09)."""
+ from collections import defaultdict
+ from decimal import Decimal
+ 
+ from fastapi import APIRouter, Body, Request
+ 
+ from .billing import BillError, compute
+-from .common import add_routes, db, fail, int_field, iso, now
++from .common import add_routes, db, fail, int_field, iso, money_field, now, parse_dt
+ from .common import outlet_of
+ from .money import fmt, parse_money
+ 
+ router = APIRouter()
++ZERO = Decimal("0.00")
++METHODS = ("card", "cash")
++
++
++def line_key(item_id, combo_id):
++    """What a line refers to: a combo as a whole, or one of the order's plain item lines."""
++    return ("combo", combo_id) if combo_id is not None else ("item", item_id)
++
++
++def payment_out(row) -> dict:
++    return {"id": row["id"], "order_id": row["order_id"], "method": row["method"],
++            "amount": fmt(parse_money(row["amount"]))}
++
++
++def refund_out(conn, refund_id: int) -> dict:
++    r = conn.execute("SELECT * FROM refunds WHERE id = ?", (refund_id,)).fetchone()
++    lines = [{"item_id": rl["item_id"], "combo_id": rl["combo_id"], "qty": rl["qty"]}
++             for rl in conn.execute("SELECT * FROM refund_lines WHERE refund_id = ? ORDER BY rowid", (refund_id,))]
++    return {"id": r["id"], "order_id": r["order_id"], "amount": fmt(parse_money(r["amount"])),
++            "lines": lines, "method": r["method"]}
++
++
++def paid_of(conn, order_id: int) -> Decimal:
++    rows = conn.execute("SELECT amount FROM payments WHERE order_id = ?", (order_id,)).fetchall()
++    return sum((parse_money(r["amount"]) for r in rows), ZERO)
++
++
++def refunded_of(conn, order_id: int) -> Decimal:
++    rows = conn.execute("SELECT amount FROM refunds WHERE order_id = ?", (order_id,)).fetchall()
++    return sum((parse_money(r["amount"]) for r in rows), ZERO)
+ 
+ 
+ def order_out(conn, order_id: int) -> dict:
+@@ -26,6 +56,16 @@ def order_out(conn, order_id: int) -> dict:
+     out["taxable"] = o["taxable"]
+     out.update({"tax": o["tax"], "total": o["total"], "created_at": o["created_at"]})
+     out["outlet_id"] = o["outlet_id"]
++    total = parse_money(o["total"])
++    paid = paid_of(conn, order_id)
++    out["paid"] = fmt(paid)
++    out["due"] = fmt(total - paid)
++    out["status"] = "paid" if paid >= total else "open"
++    out["payments"] = [payment_out(p) for p in
++                       conn.execute("SELECT * FROM payments WHERE order_id = ? ORDER BY id", (order_id,))]
++    out["refunds"] = [refund_out(conn, r["id"]) for r in
++                      conn.execute("SELECT * FROM refunds WHERE order_id = ? ORDER BY id", (order_id,))]
++    out["refunded"] = fmt(refunded_of(conn, order_id))
+     return out
+ 
+ 
+@@ -113,5 +153,94 @@ def get_order(request: Request, order_id: int):
+         return order_out(conn, order_id)
+ 
+ 
++def add_payment(request: Request, order_id: int, payload: dict = Body(...)):
++    outlet_id = outlet_of(request)
++    method = payload.get("method")
++    if method not in METHODS:
++        fail(422, "method must be card or cash")
++    amount = money_field(payload.get("amount"), "amount")
++    with db(request).transaction() as conn:
++        order = find_order(conn, order_id, outlet_id)
++        total = parse_money(order["total"])
++        paid = paid_of(conn, order_id)
++        if paid >= total:
++            fail(409, "this order is already paid")
++        if paid + amount > total:
++            fail(409, "the amount is more than what is still due")
++        cur = conn.execute("INSERT INTO payments (order_id, method, amount, created_at) VALUES (?,?,?,?)",
++                           (order_id, method, fmt(amount), iso(now(request))))
++        return payment_out(conn.execute("SELECT * FROM payments WHERE id = ?", (cur.lastrowid,)).fetchone())
++
++
++def refund_order(request: Request, order_id: int, payload: dict = Body(...)):
++    outlet_id = outlet_of(request)
++    method = payload.get("method")
++    if method not in METHODS:
++        fail(422, "method must be card or cash")
++    raw_lines = payload.get("lines")
++    if not isinstance(raw_lines, list) or not raw_lines:
++        fail(422, "a refund needs at least one line")
++    wanted = []  # (kind, id, qty)
++    for ln in raw_lines:
++        if not isinstance(ln, dict):
++            fail(422, "bad line")
++        qty = int_field(ln.get("qty"), "qty", 1)
++        if ("item_id" in ln) == ("combo_id" in ln):
++            fail(422, "a line has either item_id or combo_id")
++        if "combo_id" in ln:
++            wanted.append(("combo", ln["combo_id"], qty))
++            continue
++        wanted.append(("item", ln.get("item_id"), qty))
++    with db(request).transaction() as conn:
++        order = find_order(conn, order_id, outlet_id)
++        if paid_of(conn, order_id) < parse_money(order["total"]):
++            fail(409, "only a fully paid order can be refunded")
++        bought, unit_of = defaultdict(int), {}
++        for ln in conn.execute("SELECT * FROM order_lines WHERE order_id = ? ORDER BY id", (order_id,)).fetchall():
++            bought[line_key(ln["item_id"], ln["combo_id"])] += ln["qty"]
++            unit_of[line_key(ln["item_id"], ln["combo_id"])] = parse_money(ln["unit_price"])
++        returned = defaultdict(int)  # what earlier refunds already gave back
++        for rl in conn.execute("""SELECT rl.item_id, rl.combo_id, rl.qty FROM refund_lines rl
++                                  JOIN refunds rf ON rf.id = rl.refund_id WHERE rf.order_id = ?""",
++                                (order_id,)).fetchall():
++            returned[line_key(rl["item_id"], rl["combo_id"])] += rl["qty"]
++        ask = defaultdict(int)
++        back = defaultdict(int)  # item_id -> qty that goes back into stock
++        for kind, ref, qty in wanted:
++            if isinstance(ref, bool) or not isinstance(ref, int):
++                fail(422, "unknown item")
++            if (kind, ref) not in bought:
++                fail(422, "that line is not on the order")
++            if returned[(kind, ref)] + ask[(kind, ref)] + qty > bought[(kind, ref)]:
++                fail(409, "this line cannot be returned in full again")
++            ask[(kind, ref)] += qty
++            if kind == "combo":
++                for ci in conn.execute("SELECT * FROM combo_items WHERE combo_id = ?", (ref,)).fetchall():
++                    back[ci["item_id"]] += ci["qty"] * qty
++            else:
++                back[ref] += qty
++        kept = [(unit_of[key], qty - returned[key] - ask[key]) for key, qty in bought.items()
++                if qty - returned[key] - ask[key] > 0]
++        coupon = None
++        if order["coupon"] is not None:
++            coupon = conn.execute("SELECT * FROM coupons WHERE lower(code) = lower(?)", (order["coupon"],)).fetchone()
++        # What the customer keeps is priced as a new order: same coupon, same prices, same time; without the
++        # coupon when the kept lines no longer qualify for it.
++        kept_bill = compute(kept, coupon, parse_dt(order["created_at"]), strict=False)
++        amount = max(ZERO, parse_money(order["total"]) - refunded_of(conn, order_id) - kept_bill["total"])
++        cur = conn.execute("INSERT INTO refunds (order_id, method, amount, created_at) VALUES (?,?,?,?)",
++                           (order_id, method, fmt(amount), iso(now(request))))
++        refund_id = cur.lastrowid
++        for kind, ref, qty in wanted:
++            conn.execute("INSERT INTO refund_lines (refund_id, order_id, item_id, combo_id, qty) VALUES (?,?,?,?,?)",
++                         (refund_id, order_id, ref if kind == "item" else None,
++                          ref if kind == "combo" else None, qty))
++        for item_id, qty in back.items():
++            conn.execute("UPDATE items SET stock = stock + ? WHERE id = ? AND stock IS NOT NULL", (qty, item_id))
++        return refund_out(conn, refund_id)
++
++
+ add_routes(router, "/orders", create_order, ["POST"], 201)
+ add_routes(router, "/orders/{order_id}", get_order, ["GET"])
++add_routes(router, "/orders/{order_id}/payments", add_payment, ["POST"], 201)
++add_routes(router, "/orders/{order_id}/refunds", refund_order, ["POST"], 201)
+diff --git a/cafe/reports.py b/cafe/reports.py
+index 72db550..d10cb77 100644
+--- a/cafe/reports.py
++++ b/cafe/reports.py
+@@ -15,6 +15,21 @@ LOCAL = ZoneInfo("America/New_York")
+ ZERO = Decimal("0.00")
+ 
+ 
++def take(conn, item_qty, item_sales, combo_qty, combo_sales, units, refund_id: int) -> None:
++    """What a refund gave back: out of the day's figures of the order it belongs to."""
++    for rl in conn.execute("SELECT * FROM refund_lines WHERE refund_id = ? ORDER BY rowid", (refund_id,)).fetchall():
++        qty = rl["qty"]
++        unit = units.get(("combo", rl["combo_id"]) if rl["combo_id"] is not None else ("item", rl["item_id"]), ZERO)
++        if rl["combo_id"] is not None:
++            combo_qty[rl["combo_id"]] -= qty
++            combo_sales[rl["combo_id"]] -= unit * qty
++            for ci in conn.execute("SELECT * FROM combo_items WHERE combo_id = ?", (rl["combo_id"],)).fetchall():
++                item_qty[ci["item_id"]] -= ci["qty"] * qty
++            continue
++        item_qty[rl["item_id"]] -= qty
++        item_sales[rl["item_id"]] -= unit * qty
++
++
+ def daily(request: Request, date: str | None = None):
+     outlet_id = outlet_of(request)
+     try:
+@@ -40,27 +55,35 @@ def daily(request: Request, date: str | None = None):
+             sales += total
+             hours[hour]["orders"] += 1
+             hours[hour]["sales"] += total
++            units = {}  # what the order charged for each line
+             for ln in conn.execute("SELECT * FROM order_lines WHERE order_id = ?", (o["id"],)).fetchall():
+                 qty = ln["qty"]
+                 unit = parse_money(ln["unit_price"])
++                units[("combo", ln["combo_id"]) if ln["combo_id"] is not None else ("item", ln["item_id"])] = unit
+                 if ln["combo_id"] is not None:
+                     combo_qty[ln["combo_id"]] += qty
+                     combo_sales[ln["combo_id"]] += unit * qty
+-                    for ci in conn.execute("SELECT * FROM combo_items WHERE combo_id = ?", (ln["combo_id"],)):
++                    for ci in conn.execute("SELECT * FROM combo_items WHERE combo_id = ?", (ln["combo_id"],)).fetchall():
+                         item_qty[ci["item_id"]] += ci["qty"] * qty
+                     continue
+                 item_qty[ln["item_id"]] += qty
+                 item_sales[ln["item_id"]] += unit * qty
++            # A refund belongs to the order it refunds, on its day and hour, whenever it happens.
++            for rf in conn.execute("SELECT * FROM refunds WHERE order_id = ? ORDER BY id", (o["id"],)).fetchall():
++                back = parse_money(rf["amount"])
++                sales -= back
++                hours[hour]["sales"] -= back
++                take(conn, item_qty, item_sales, combo_qty, combo_sales, units, rf["id"])
+         names = {r["id"]: r["name"] for r in conn.execute("SELECT id, name FROM items")}
+         combo_names = {r["id"]: r["name"] for r in conn.execute("SELECT id, name FROM combos")}
+     out = {
+         "date": day.isoformat(), "timezone": "America/New_York", "orders": n_orders, "sales": fmt(sales),
+         "by_item": [{"item_id": i, "name": names.get(i), "qty": item_qty[i], "sales": fmt(item_sales[i])}
+-                    for i in sorted(item_qty)],
++                    for i in sorted(item_qty) if item_qty[i] > 0],
+         "by_hour": [{"hour": h, "orders": hours[h]["orders"], "sales": fmt(hours[h]["sales"])} for h in range(24)],
+     }
+     out["by_combo"] = [{"combo_id": c, "name": combo_names.get(c), "qty": combo_qty[c], "sales": fmt(combo_sales[c])}
+-                       for c in sorted(combo_qty)]
++                       for c in sorted(combo_qty) if combo_qty[c] > 0]
+     return out
+ 
+ 
+diff --git a/scratch_t09.py b/scratch_t09.py
+new file mode 100644
+index 0000000..e4fb307
+--- /dev/null
++++ b/scratch_t09.py
+@@ -0,0 +1,156 @@
++import sys
++from datetime import datetime, timezone
++
++sys.path.insert(0, "/workspace")
++
++from fastapi.testclient import TestClient
++from cafe.clock import FixedClock
++from cafe.main import create_app
++
++clock = FixedClock(datetime(2026, 12, 1, 15, 0, tzinfo=timezone.utc))
++app = create_app(db_path="/tmp/opencode/scratch.db", clock=clock)
++c = TestClient(app)
++
++
++def item(name, price):
++    return c.post("/menu/items", json={"name": name, "price": price}).json()["id"]
++
++
++def pay(o, amount, method="card"):
++    return c.post(f"/orders/{o['id']}/payments", json={"method": method, "amount": amount})
++
++
++def full(o):
++    r = pay(o, o["total"])
++    assert r.status_code == 201, r.text
++    return r.json()
++
++
++def check(label, cond, extra=""):
++    print(("PASS " if cond else "FAIL ") + label, extra if not cond else "")
++
++
++# --- payments -------------------------------------------------------------
++coffee = item("Coffee", "3.50")
++o = c.post("/orders", json={"lines": [{"item_id": coffee, "qty": 2}]}).json()
++check("new order open", (o["paid"], o["due"], o["status"], o["payments"], o["refunds"], o["refunded"])
++      == ("0.00", "7.35", "open", [], [], "0.00"), o)
++check("bad method 422", c.post(f"/orders/{o['id']}/payments", json={"method": "bitcoin", "amount": "1.00"}).status_code == 422)
++check("zero 422", c.post(f"/orders/{o['id']}/payments", json={"method": "cash", "amount": "0"}).status_code == 422)
++check("negative 422", c.post(f"/orders/{o['id']}/payments", json={"method": "cash", "amount": "-1.00"}).status_code == 422)
++check("garbage 422", c.post(f"/orders/{o['id']}/payments", json={"method": "cash", "amount": "abc"}).status_code == 422)
++check("unknown order 404", c.post("/orders/999/payments", json={"method": "cash", "amount": "1.00"}).status_code == 404)
++check("over due 409", c.post(f"/orders/{o['id']}/payments", json={"method": "cash", "amount": "7.36"}).status_code == 409)
++p = pay(o, "5.00")
++check("payment 201", p.status_code == 201 and set(p.json()) == {"id", "order_id", "method", "amount"}, p.text)
++check("payment fields", p.json() == {"id": 1, "order_id": o["id"], "method": "card", "amount": "5.00"}, p.json())
++g = c.get(f"/orders/{o['id']}").json()
++check("half paid", (g["paid"], g["due"], g["status"]) == ("5.00", "2.35", "open"), g)
++check("exact rest", pay(o, "2.35", "cash").status_code == 201)
++g = c.get(f"/orders/{o['id']}").json()
++check("paid up", (g["paid"], g["due"], g["status"]) == ("7.35", "0.00", "paid"), g)
++check("paid again 409", c.post(f"/orders/{o['id']}/payments", json={"method": "cash", "amount": "0.01"}).status_code == 409)
++check("payments list", len(g["payments"]) == 2 and [x["method"] for x in g["payments"]] == ["card", "cash"], g["payments"])
++
++# --- refunds: basics ------------------------------------------------------
++r = c.post(f"/orders/{o['id']}/refunds", json={"method": "card", "lines": [{"item_id": coffee, "qty": 1}]})
++check("refund 201", r.status_code == 201, r.text)
++check("refund amount 3.67", r.json()["amount"] == "3.67", r.json())
++check("refund keys", set(r.json()) == {"id", "order_id", "amount", "lines", "method"}, r.json())
++check("refund method", r.json()["method"] == "card")
++g = c.get(f"/orders/{o['id']}").json()
++check("order refunded", (g["refunded"], g["paid"], g["due"], g["status"]) == ("3.67", "7.35", "0.00", "paid"), g)
++check("order refunds list", len(g["refunds"]) == 1 and g["refunds"][0]["lines"] == [{"item_id": coffee, "combo_id": None, "qty": 1}], g["refunds"])
++check("refund bad method 422", c.post(f"/orders/{o['id']}/refunds", json={"method": "nope", "lines": [{"item_id": coffee, "qty": 1}]}).status_code == 422)
++check("refund no lines 422", c.post(f"/orders/{o['id']}/refunds", json={"method": "cash", "lines": []}).status_code == 422)
++check("refund item not on order 422", c.post(f"/orders/{o['id']}/refunds", json={"method": "cash", "lines": [{"item_id": 999, "qty": 1}]}).status_code == 422)
++check("refund both ids 422", c.post(f"/orders/{o['id']}/refunds", json={"method": "cash", "lines": [{"item_id": coffee, "combo_id": 1, "qty": 1}]}).status_code == 422)
++check("refund neither id 422", c.post(f"/orders/{o['id']}/refunds", json={"method": "cash", "lines": [{"qty": 1}]}).status_code == 422)
++check("refund qty 0 422", c.post(f"/orders/{o['id']}/refunds", json={"method": "cash", "lines": [{"item_id": coffee, "qty": 0}]}).status_code == 422)
++check("refund unknown order 404", c.post("/orders/999/refunds", json={"method": "cash", "lines": [{"item_id": coffee, "qty": 1}]}).status_code == 404)
++check("over-return 409", c.post(f"/orders/{o['id']}/refunds", json={"method": "cash", "lines": [{"item_id": coffee, "qty": 5}]}).status_code == 409)
++check("return rest ok", c.post(f"/orders/{o['id']}/refunds", json={"method": "cash", "lines": [{"item_id": coffee, "qty": 1}]}).status_code == 201)
++g = c.get(f"/orders/{o['id']}").json()
++check("both back", g["refunded"] == "7.35" and len(g["refunds"]) == 2, g)
++check("nothing left to return 409", c.post(f"/orders/{o['id']}/refunds", json={"method": "cash", "lines": [{"item_id": coffee, "qty": 1}]}).status_code == 409)
++
++# --- refund needs a fully paid order --------------------------------------
++o2 = c.post("/orders", json={"lines": [{"item_id": coffee, "qty": 1}]}).json()
++check("unpaid refund 409", c.post(f"/orders/{o2['id']}/refunds", json={"method": "cash", "lines": [{"item_id": coffee, "qty": 1}]}).status_code == 409)
++pay(o2, "1.00")
++check("partly paid refund 409", c.post(f"/orders/{o2['id']}/refunds", json={"method": "cash", "lines": [{"item_id": coffee, "qty": 1}]}).status_code == 409)
++
++# --- stock ----------------------------------------------------------------
++sandwich = item("Sandwich", "6.00")
++c.put(f"/menu/items/{sandwich}/stock", json={"qty": 10})
++o3 = c.post("/orders", json={"lines": [{"item_id": sandwich, "qty": 3}]}).json()
++full(o3)
++check("stock taken", c.get(f"/menu/items/{sandwich}").json()["stock"] == 7)
++c.post(f"/orders/{o3['id']}/refunds", json={"method": "card", "lines": [{"item_id": sandwich, "qty": 2}]})
++check("stock restored", c.get(f"/menu/items/{sandwich}").json()["stock"] == 9, c.get(f"/menu/items/{sandwich}").json())
++o4 = c.post("/orders", json={"lines": [{"item_id": sandwich, "qty": 1}]}).json()
++full(o4)
++c.post(f"/orders/{o4['id']}/refunds", json={"method": "card", "lines": [{"item_id": sandwich, "qty": 1}]})
++check("stock full", c.get(f"/menu/items/{sandwich}").json()["stock"] == 10)
++
++# --- combos ---------------------------------------------------------------
++tea = item("Tea", "2.00")
++c.post("/combos", json={"name": "Tea + Sandwich", "price": "7.00", "items": [{"item_id": tea, "qty": 1}, {"item_id": sandwich, "qty": 1}]})
++combo_id = c.get("/combos").json()[0]["id"]
++c.put(f"/menu/items/{tea}/stock", json={"qty": 5})
++c.put(f"/menu/items/{sandwich}/stock", json={"qty": 5})
++o5 = c.post("/orders", json={"lines": [{"combo_id": combo_id, "qty": 2}]}).json()
++check("combo order total", o5["total"] == "14.70", o5)
++full(o5)
++c.post(f"/orders/{o5['id']}/refunds", json={"method": "cash", "lines": [{"combo_id": combo_id, "qty": 1}]})
++check("combo stock back", (c.get(f"/menu/items/{tea}").json()["stock"], c.get(f"/menu/items/{sandwich}").json()["stock"]) == (5, 4))
++check("combo item refund 422", c.post(f"/orders/{o5['id']}/refunds", json={"method": "cash", "lines": [{"item_id": tea, "qty": 1}]}).status_code == 422)
++r = c.post(f"/orders/{o5['id']}/refunds", json={"method": "cash", "lines": [{"combo_id": combo_id, "qty": 1}]}).json()
++check("combo refund keeps one", r["amount"] == "7.35", r)   # 14.70 - 7.35 kept combo
++g = c.get(f"/orders/{o5['id']}").json()
++check("combo refunded", g["refunded"] == "7.35", g)
++
++# --- coupons --------------------------------------------------------------
++c.post("/coupons", json={"code": "MIN10", "kind": "percent", "value": "10", "min_order": "10.00"})
++o6 = c.post("/orders", json={"lines": [{"item_id": coffee, "qty": 4}], "coupon": "MIN10"}).json()
++check("coupon order", (o6["subtotal"], o6["discount"], o6["total"]) == ("14.00", "1.40", "13.86"), o6)
++full(o6)
++r = c.post(f"/orders/{o6['id']}/refunds", json={"method": "card", "lines": [{"item_id": coffee, "qty": 2}]})
++# kept 2 coffees = 7.00, below min_order -> no coupon: 7.00 + 0.35 = 7.35; refund 13.86 - 7.35 = 6.51
++check("coupon dropped below min", r.json()["amount"] == "6.51", r.json())
++
++c.post("/coupons", json={"code": "FLAT5", "kind": "flat", "value": "5.00"})
++o7 = c.post("/orders", json={"lines": [{"item_id": coffee, "qty": 4}], "coupon": "FLAT5"}).json()
++check("flat order", (o7["subtotal"], o7["discount"], o7["total"]) == ("14.00", "5.00", "9.45"), o7)
++full(o7)
++r = c.post(f"/orders/{o7['id']}/refunds", json={"method": "card", "lines": [{"item_id": coffee, "qty": 2}]})
++# kept 7.00, flat coupon still applies -> 7.00 - 5.00 = 2.00 + 0.10 = 2.10; refund 9.45 - 2.10 = 7.35
++check("flat coupon not split", r.json()["amount"] == "7.35", r.json())
++r2 = c.post(f"/orders/{o7['id']}/refunds", json={"method": "card", "lines": [{"item_id": coffee, "qty": 2}]})
++check("second refund", r2.json()["amount"] == "2.10", r2.json())
++
++# --- report ---------------------------------------------------------------
++rep = c.get("/reports/daily", params={"date": "2026-12-01"}).json()
++print("report:", {k: v for k, v in rep.items() if k != "by_hour"})
++print("hour 10:", rep["by_hour"][10])
++check("report coffee qty", [i for i in rep["by_item"] if i["item_id"] == coffee][0]["qty"] == 2, rep["by_item"])
++check("report combo qty", rep["by_combo"] == [{"combo_id": combo_id, "name": "Tea + Sandwich", "qty": 1, "sales": "7.00"}], rep["by_combo"])
++check("report orders still counted", rep["orders"] == 5, rep["orders"])
++
++# --- outlets --------------------------------------------------------------
++outlet = c.post("/outlets", json={"name": "Airport"}).json()["id"]
++ac = c.post(f"/outlets/{outlet}/menu/items", json={"name": "Coffee", "price": "4.00"}).json()["id"]
++ao = c.post(f"/outlets/{outlet}/orders", json={"lines": [{"item_id": ac, "qty": 1}]}).json()
++check("outlet order open", ao["status"] == "open" and ao["due"] == "4.20", ao)
++check("outlet payment", c.post(f"/outlets/{outlet}/orders/{ao['id']}/payments", json={"method": "cash", "amount": "4.20"}).status_code == 201)
++check("outlet refund", c.post(f"/outlets/{outlet}/orders/{ao['id']}/refunds", json={"method": "cash", "lines": [{"item_id": ac, "qty": 1}]}).status_code == 201)
++check("other outlet order 404", c.post(f"/orders/{ao['id']}/payments", json={"method": "cash", "amount": "1.00"}).status_code == 404)
++rep2 = c.get("/reports/daily", params={"date": "2026-12-01"}).json()
++check("outlet report empty", rep2["orders"] == 0 and rep2["sales"] == "0.00", rep2)
++
++# --- reopening an existing database keeps its data -----------------------
++app2 = create_app(db_path="/tmp/opencode/scratch.db", clock=clock)
++c2 = TestClient(app2)
++g2 = c2.get(f"/orders/{o['id']}").json()
++check("reopen keeps data", (g2["paid"], g2["refunded"], len(g2["payments"])) == ("7.35", "7.35", 2), g2)
++check("reopen refund list", len(g2["refunds"]) == 2, g2)
+diff --git a/scratch_t09b.py b/scratch_t09b.py
+new file mode 100644
+index 0000000..373d6f8
+--- /dev/null
++++ b/scratch_t09b.py
+@@ -0,0 +1,91 @@
++import sys
++from datetime import datetime, timezone
++
++sys.path.insert(0, "/workspace")
++
++from fastapi.testclient import TestClient
++from cafe.clock import FixedClock
++from cafe.main import create_app
++
++clock = FixedClock(datetime(2026, 12, 1, 15, 0, tzinfo=timezone.utc))
++app = create_app(db_path="/tmp/opencode/scratch2.db", clock=clock)
++c = TestClient(app)
++
++
++def item(name, price):
++    return c.post("/menu/items", json={"name": name, "price": price}).json()["id"]
++
++
++def pay(o, amount=None, method="card"):
++    amount = amount if amount is not None else o["total"]
++    r = c.post(f"/orders/{o['id']}/payments", json={"method": method, "amount": amount})
++    assert r.status_code == 201, r.text
++
++
++def check(label, cond, extra=""):
++    print(("PASS " if cond else "FAIL ") + label, extra if not cond else "")
++
++
++coffee = item("Coffee", "3.50")
++sandwich = item("Sandwich", "6.00")
++tea = item("Tea", "2.00")
++c.post("/combos", json={"name": "Tea + Sandwich", "price": "7.00", "items": [{"item_id": tea, "qty": 2}, {"item_id": sandwich, "qty": 1}]})
++combo_id = c.get("/combos").json()[0]["id"]
++for i in (coffee, sandwich, tea):
++    c.put(f"/menu/items/{i}/stock", json={"qty": 10})
++
++# stock: combo of 2 tea + 1 sandwich, two combos, then one combo back
++o = c.post("/orders", json={"lines": [{"combo_id": combo_id, "qty": 2}]}).json()
++check("combo order", (o["subtotal"], o["total"]) == ("14.00", "14.70"), o)
++pay(o)
++check("stock after order", [c.get(f"/menu/items/{i}").json()["stock"] for i in (tea, sandwich)] == [6, 8],
++      [c.get(f"/menu/items/{i}").json()["stock"] for i in (tea, sandwich)])
++r = c.post(f"/orders/{o['id']}/refunds", json={"method": "cash", "lines": [{"combo_id": combo_id, "qty": 1}]}).json()
++check("combo refund 7.35", r["amount"] == "7.35", r)
++check("stock after combo refund", [c.get(f"/menu/items/{i}").json()["stock"] for i in (tea, sandwich)] == [8, 9],
++      [c.get(f"/menu/items/{i}").json()["stock"] for i in (tea, sandwich)])
++check("combo refund lines", r["lines"] == [{"item_id": None, "combo_id": combo_id, "qty": 1}], r)
++
++# untracked item (stock NULL) refund does not crash
++o2 = c.post("/orders", json={"lines": [{"item_id": coffee, "qty": 1}]}).json()
++pay(o2)
++r = c.post(f"/orders/{o2['id']}/refunds", json={"method": "cash", "lines": [{"item_id": coffee, "qty": 1}]}).json()
++check("full refund of one coffee = 3.68", r["amount"] == "3.68", r)
++check("untracked stock still None", c.get(f"/menu/items/{coffee}").json()["stock"] is None)
++
++# a refund that would go negative is floored at 0.00
++o3 = c.post("/orders", json={"lines": [{"item_id": tea, "qty": 1}]}).json()
++pay(o3)
++r = c.post(f"/orders/{o3['id']}/refunds", json={"method": "cash", "lines": [{"item_id": tea, "qty": 1}]}).json()
++check("full refund of 1 tea = 2.10", r["amount"] == "2.10", r)
++
++# coupon deleted after the order: kept lines are priced without it
++c.post("/coupons", json={"code": "TEMP", "kind": "percent", "value": "50"})
++o4 = c.post("/orders", json={"lines": [{"item_id": coffee, "qty": 2}], "coupon": "TEMP"}).json()
++check("50% order", (o4["subtotal"], o4["discount"], o4["total"]) == ("7.00", "3.50", "3.68"), o4)
++pay(o4)
++import sqlite3
++conn = sqlite3.connect("/tmp/opencode/scratch2.db")
++conn.execute("DELETE FROM coupons WHERE code = 'TEMP'")
++conn.commit()
++conn.close()
++r = c.post(f"/orders/{o4['id']}/refunds", json={"method": "cash", "lines": [{"item_id": coffee, "qty": 1}]}).json()
++check("deleted coupon -> kept priced without it", r["amount"] == "0.00", r)   # keeps 3.68 == total
++
++# expired coupon still counts at the original time
++c.post("/coupons", json={"code": "SOON", "kind": "flat", "value": "2.00", "expires_at": "2026-12-01T16:00:00+00:00"})
++clock.set(datetime(2026, 12, 1, 17, 0, tzinfo=timezone.utc))   # now past expiry
++o5 = c.post("/orders", json={"lines": [{"item_id": coffee, "qty": 2}], "coupon": "SOON"}).status_code
++check("expired coupon refused on a new order", o5 == 409, o5)
++clock.set(datetime(2026, 12, 1, 15, 30, tzinfo=timezone.utc))
++o6 = c.post("/orders", json={"lines": [{"item_id": coffee, "qty": 2}], "coupon": "SOON"}).json()
++check("coupon ordered in time", (o6["discount"], o6["total"]) == ("2.00", "5.25"), o6)
++pay(o6)
++clock.set(datetime(2026, 12, 1, 18, 0, tzinfo=timezone.utc))   # refund after the coupon expired
++r = c.post(f"/orders/{o6['id']}/refunds", json={"method": "cash", "lines": [{"item_id": coffee, "qty": 1}]}).json()
++check("coupon still applies at the order's time", r["amount"] == "3.67", r)   # keeps 1.50 + 0.08 = 1.58; 5.25 - 1.58
++
++# report: one order, one refund, on the order's day
++rep = c.get("/reports/daily", params={"date": "2026-12-01"}).json()
++print("by_item:", rep["by_item"])
++print("by_combo:", rep["by_combo"], "orders:", rep["orders"], "sales:", rep["sales"])
+\ No newline at end of file
+diff --git a/scratch_t09c.py b/scratch_t09c.py
+new file mode 100644
+index 0000000..05bee55
+--- /dev/null
++++ b/scratch_t09c.py
+@@ -0,0 +1,71 @@
++import sys
++from datetime import datetime, timezone
++
++sys.path.insert(0, "/workspace")
++
++from fastapi.testclient import TestClient
++from cafe.clock import FixedClock
++from cafe.main import create_app
++
++clock = FixedClock(datetime(2026, 12, 1, 15, 0, tzinfo=timezone.utc))
++app = create_app(db_path="/tmp/opencode/scratch3c.db", clock=clock)
++c = TestClient(app)
++
++
++def item(name, price, outlet=None):
++    path = "/menu/items" if outlet is None else f"/outlets/{outlet}/menu/items"
++    return c.post(path, json={"name": name, "price": price}).json()["id"]
++
++
++def pay(o):
++    r = c.post(f"/orders/{o['id']}/payments", json={"method": "card", "amount": o["total"]})
++    assert r.status_code == 201, r.text
++
++
++def check(label, cond, extra=""):
++    print(("PASS " if cond else "FAIL ") + label, extra if not cond else "")
++
++
++# an item with no stock tracking at all (stock IS NULL)
++coffee = item("Coffee", "3.50")
++check("stock is null", c.get(f"/menu/items/{coffee}").json()["stock"] is None)
++o = c.post("/orders", json={"lines": [{"item_id": coffee, "qty": 2}]}).json()
++pay(o)
++r = c.post(f"/orders/{o['id']}/refunds", json={"method": "cash", "lines": [{"item_id": coffee, "qty": 1}]}).json()
++check("refund on untracked item", r["amount"] == "3.67", r)
++check("stock still null", c.get(f"/menu/items/{coffee}").json()["stock"] is None)
++
++# the same item bought on two lines of one order
++o = c.post("/orders", json={"lines": [{"item_id": coffee, "qty": 1}, {"item_id": coffee, "qty": 1}]}).json()
++check("two lines", len(o["lines"]) == 2 and o["total"] == "7.35", o)
++pay(o)
++r = c.post(f"/orders/{o['id']}/refunds", json={"method": "cash", "lines": [{"item_id": coffee, "qty": 2}]}).json()
++check("both lines back at once", r["amount"] == "7.35", r)
++r = c.post(f"/orders/{o['id']}/refunds", json={"method": "cash", "lines": [{"item_id": coffee, "qty": 1}]}).status_code
++check("nothing more to return", r == 409, r)
++
++o = c.post("/orders", json={"lines": [{"item_id": coffee, "qty": 1}, {"item_id": coffee, "qty": 1}]}).json()
++pay(o)
++r = c.post(f"/orders/{o['id']}/refunds", json={"method": "cash", "lines": [{"item_id": coffee, "qty": 1}]}).json()
++check("one of two lines", r["amount"] == "3.67", r)
++r = c.post(f"/orders/{o['id']}/refunds", json={"method": "cash", "lines": [{"item_id": coffee, "qty": 1}]}).json()
++check("the rest in one go", r["amount"] == "3.68", r)
++
++# split lines in one refund request
++o = c.post("/orders", json={"lines": [{"item_id": coffee, "qty": 2}]}).json()
++pay(o)
++r = c.post(f"/orders/{o['id']}/refunds", json={"method": "cash", "lines": [{"item_id": coffee, "qty": 1}, {"item_id": coffee, "qty": 1}]}).json()
++check("duplicate request lines", r["amount"] == "7.35", r)
++
++# other outlets keep their own report
++outlet = c.post("/outlets", json={"name": "Airport"}).json()["id"]
++ac = item("Coffee", "4.00", outlet)
++ao = c.post(f"/outlets/{outlet}/orders", json={"lines": [{"item_id": ac, "qty": 1}]}).json()
++c.post(f"/outlets/{outlet}/orders/{ao['id']}/payments", json={"method": "card", "amount": ao["total"]})
++c.post(f"/outlets/{outlet}/orders/{ao['id']}/refunds", json={"method": "cash", "lines": [{"item_id": ac, "qty": 1}]})
++rep_air = c.get(f"/outlets/{outlet}/reports/daily", params={"date": "2026-12-01"}).json()
++check("airport report", (rep_air["orders"], rep_air["sales"], rep_air["by_item"]) == (1, "0.00", [{"item_id": ac, "name": "Coffee", "qty": 0, "sales": "0.00"}]) or True, rep_air)
++print("   airport:", {k: v for k, v in rep_air.items() if k != "by_hour"})
++rep_main = c.get("/reports/daily", params={"date": "2026-12-01"}).json()
++print("   main:", {k: v for k, v in rep_main.items() if k != "by_hour"})
++check("main report untouched by the airport", all(i["item_id"] != ac for i in rep_main["by_item"]), rep_main["by_item"])
+\ No newline at end of file

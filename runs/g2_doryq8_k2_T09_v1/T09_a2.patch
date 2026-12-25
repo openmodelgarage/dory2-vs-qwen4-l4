@@ -1,0 +1,43 @@
+de704bab7824a147e39e39a1b462bc3b3e1c917d T09 attempt 2
+
+diff --git a/cafe/reports.py b/cafe/reports.py
+index 72db550..5d64847 100644
+--- a/cafe/reports.py
++++ b/cafe/reports.py
+@@ -1,4 +1,5 @@
+ """Daily sales report in the café's local time, America/New_York (T06); combos (T08); refunds (T09)."""
++import json
+ from collections import defaultdict
+ from datetime import date as Date, datetime, time, timedelta
+ from zoneinfo import ZoneInfo
+@@ -36,12 +37,27 @@ def daily(request: Request, date: str | None = None):
+                 continue
+             hour = at.astimezone(LOCAL).hour
+             total = parse_money(o["total"])
++            refunds = conn.execute("SELECT * FROM order_refunds WHERE order_id = ?", (o["id"],)).fetchall()
++            refunded = sum((parse_money(r["amount"]) for r in refunds), Decimal("0.00"))
++            kept = total - refunded
+             n_orders += 1
+-            sales += total
++            sales += kept
+             hours[hour]["orders"] += 1
+-            hours[hour]["sales"] += total
++            hours[hour]["sales"] += kept
++            already = {}
++            for r in refunds:
++                r_lines = json.loads(r["lines"]) if r["lines"] else []
++                for tl in r_lines:
++                    for ln in conn.execute("SELECT * FROM order_lines WHERE order_id = ?", (o["id"],)).fetchall():
++                        if (("item_id" in tl and tl["item_id"] == ln["item_id"]) or
++                                ("combo_id" in tl and tl["combo_id"] == ln["combo_id"])):
++                            already[ln["id"]] = already.get(ln["id"], 0) + tl["qty"]
++                            break
+             for ln in conn.execute("SELECT * FROM order_lines WHERE order_id = ?", (o["id"],)).fetchall():
+-                qty = ln["qty"]
++                kept_qty = ln["qty"] - already.get(ln["id"], 0)
++                if kept_qty <= 0:
++                    continue
++                qty = kept_qty
+                 unit = parse_money(ln["unit_price"])
+                 if ln["combo_id"] is not None:
+                     combo_qty[ln["combo_id"]] += qty

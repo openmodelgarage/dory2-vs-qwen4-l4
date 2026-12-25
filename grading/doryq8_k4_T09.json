@@ -1,0 +1,77 @@
+{
+ "config": "doryq8_k4",
+ "ticket": "T09",
+ "kind": "main",
+ "run_id": "g2_doryq8_k4_T09_v2",
+ "attempts": [
+  {
+   "config": "doryq8_k4",
+   "ticket": "T09",
+   "attempt": 1,
+   "kind": "main",
+   "passed": true,
+   "failure_category": null,
+   "hidden": "15/15",
+   "own_passed": true,
+   "failing": [],
+   "messages": {},
+   "eval_status": "scored",
+   "flags": [],
+   "regressions": [],
+   "lines_changed": 160,
+   "server": {
+    "load_s": 13,
+    "serve_wall_s": 12.2,
+    "server_log": "logs/server_doryq8_k4_101557.log",
+    "gpu_layers": "53/53",
+    "kv_mib": 7680.0,
+    "loops_logged": "4",
+    "vram_after_load": "12056"
+   },
+   "stage_start": 1798193828.4292314,
+   "stage_end": 1798196130.6050837,
+   "gpu_s": 2302.2,
+   "rate_factor": 1.5,
+   "gpu_rs": 26.42,
+   "run_id": "g2_doryq8_k4_T09_v2",
+   "provider_used": "local",
+   "input_tokens": 2851160,
+   "output_tokens": 39619,
+   "reasoning_tokens": 0,
+   "cached_tokens": 2820447,
+   "billed_cost_usd": 0,
+   "cost_kind": "gpu_time",
+   "ttft_ms": 477.5,
+   "output_tok_per_s": 16.73,
+   "wall_time_s": 2263.5,
+   "over_budget": false,
+   "end_category": "completed",
+   "requests": 62,
+   "bad_http": [],
+   "unfinished_replies": 0,
+   "refused": 0,
+   "refuse_reason": "completed",
+   "agent_returncode": 0,
+   "tool_calls": 72,
+   "tool_calls_bad_json": 0,
+   "agent_tool_status": {
+    "completed": 72,
+    "error": 0,
+    "invalid": 0
+   },
+   "max_prompt_tokens": 67497,
+   "model_time_s": 2238.7,
+   "t0": 1798193841.2739694,
+   "t1": 1798196106.78033
+  }
+ ],
+ "voids": [
+  {
+   "attempt": 1,
+   "why": "doryq8_k4-T09-a1: None ok=10 bad=[]",
+   "t": 1798193450.3817067
+  }
+ ],
+ "first_pass": true,
+ "final_pass": true
+}

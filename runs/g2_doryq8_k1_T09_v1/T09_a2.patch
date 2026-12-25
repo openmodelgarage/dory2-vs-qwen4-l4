@@ -1,0 +1,201 @@
+3dc5ecfffc43c4bb62f4fc8ef37b5218115bd6dd T09 attempt 2
+
+diff --git a/cafe/db.py b/cafe/db.py
+index 79149ab..9009c45 100644
+--- a/cafe/db.py
++++ b/cafe/db.py
+@@ -10,7 +10,8 @@ SCHEMA = [
+         available INTEGER NOT NULL DEFAULT 1)""",
+     """CREATE TABLE IF NOT EXISTS orders (
+         id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL,
+-        subtotal TEXT NOT NULL, tax TEXT NOT NULL, total TEXT NOT NULL)""",
++        subtotal TEXT NOT NULL, tax TEXT NOT NULL, total TEXT NOT NULL,
++        payments TEXT, refunds TEXT, refunded TEXT)""",
+     """CREATE TABLE IF NOT EXISTS order_lines (
+         id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL REFERENCES orders(id),
+         item_id INTEGER, name TEXT NOT NULL, qty INTEGER NOT NULL,
+@@ -31,6 +32,9 @@ ADDED_COLUMNS = [
+     ("orders", "coupon", "TEXT"),
+     ("orders", "discount", "TEXT NOT NULL DEFAULT '0.00'"),
+     ("orders", "taxable", "TEXT"),
++    ("orders", "payments", "TEXT"),
++    ("orders", "refunds", "TEXT"),
++    ("orders", "refunded", "TEXT"),
+     ("items", "stock", "INTEGER"),
+     ("items", "outlet_id", "INTEGER NOT NULL DEFAULT 1"),
+     ("orders", "outlet_id", "INTEGER NOT NULL DEFAULT 1"),
+diff --git a/cafe/orders.py b/cafe/orders.py
+index ebf904f..5ec2c58 100644
+--- a/cafe/orders.py
++++ b/cafe/orders.py
+@@ -4,6 +4,8 @@ from decimal import Decimal
+ 
+ from fastapi import APIRouter, Body, Request
+ 
++import json
++
+ from .billing import BillError, compute
+ from .common import add_routes, db, fail, int_field, iso, now
+ from .common import outlet_of
+@@ -26,6 +28,15 @@ def order_out(conn, order_id: int) -> dict:
+     out["taxable"] = o["taxable"]
+     out.update({"tax": o["tax"], "total": o["total"], "created_at": o["created_at"]})
+     out["outlet_id"] = o["outlet_id"]
++    out["payments"] = _parse_payments(o["payments"])
++    out["refunds"] = _parse_refunds(o["refunds"])
++    out["refunded"] = _parse_refunded(o["refunded"])
++    paid = _parse_paid(o["payments"])
++    refunded = _parse_refunded(o["refunded"])
++    due = parse_money(o["total"]) - paid
++    out["paid"] = paid
++    out["due"] = due
++    out["status"] = "paid" if paid >= parse_money(o["total"]) else "open"
+     return out
+ 
+ 
+@@ -106,6 +117,139 @@ def create_order(request: Request, payload: dict = Body(...)):
+         return order_out(conn, order_id)
+ 
+ 
++def create_payment(request: Request, payload: dict = Body(...)):
++    outlet_id = outlet_of(request)
++    method = payload.get("method")
++    if method not in ("card", "cash"):
++        fail(422, "method must be card or cash")
++    amount = money_field(payload.get("amount"), "amount")
++    with db(request).transaction() as conn:
++        find_order(conn, payload["order_id"], outlet_id)
++        order = conn.execute("SELECT * FROM orders WHERE id = ?", (payload["order_id"],)).fetchone()
++        paid = _parse_paid(order["payments"])
++        refunded = _parse_refunded(order["refunded"])
++        due = parse_money(order["total"]) - paid
++        if paid >= parse_money(order["total"]):
++            fail(409, "the order is already fully paid")
++        if amount > due:
++            fail(409, "the amount is more than what is still due")
++        conn.execute(
++            "INSERT INTO payments (order_id, method, amount) VALUES (?,?,?)",
++            (payload["order_id"], method, str(amount)))
++        conn.execute(
++            "UPDATE orders SET paid = ? WHERE id = ?",
++            (fmt(paid + amount), payload["order_id"]))
++        return {"id": payload["order_id"], "order_id": payload["order_id"], "method": method, "amount": fmt(amount)}
++
++
++def create_refund(request: Request, payload: dict = Body(...)):
++    outlet_id = outlet_of(request)
++    with db(request).transaction() as conn:
++        find_order(conn, payload["order_id"], outlet_id)
++        order = conn.execute("SELECT * FROM orders WHERE id = ?", (payload["order_id"],)).fetchone()
++        if order["status"] != "paid":
++            fail(409, "the order is not fully paid")
++        lines = payload["lines"]
++        refunds = []
++        for ln in lines:
++            qty = int_field(ln.get("qty"), "qty", 1)
++            ref = ln.get("item_id") or ln.get("combo_id")
++            if ref is not None:
++                ols = conn.execute("SELECT * FROM order_lines WHERE order_id = ? AND combo_id IS NULL AND item_id = ?", (payload["order_id"], ref)).fetchall()
++                if not ols:
++                    fail(422, "not on the order")
++                # used to track the total already refunded for this line
++                refunded_so_far = _refunded_so_far(order["refunds"], ref, None)
++            else:
++                ols = conn.execute("SELECT * FROM order_lines WHERE order_id = ? AND combo_id = ?", (payload["order_id"], ref)).fetchall()
++                if not ols:
++                    fail(422, "not on the order")
++                refunded_so_far = _refunded_so_far(order["refunds"], None, ref)
++            if qty > (ols[0]["qty"] - refunded_so_far):
++                fail(409, "a line cannot return more than was bought minus what was already returned")
++        for ln in lines:
++            if ln["item_id"] is not None:
++                con = conn.execute("SELECT * FROM items WHERE id = ?", (ln["item_id"],)).fetchone()
++                if con is None:
++                    fail(422, "not on the order")
++                for ol in ols:
++                    stock = conn.execute("SELECT stock FROM items WHERE id = ?", (ol["item_id"],)).fetchone()["stock"]
++                    if stock is not None and stock < ln["qty"]:
++                        fail(409, "not enough stock")
++                    conn.execute("UPDATE items SET stock = stock + ? WHERE id = ?", (ln["qty"], ln["item_id"]))
++            else:
++                combo = conn.execute("SELECT * FROM combos WHERE id = ?", (ref,)).fetchone()
++                if combo is None:
++                    fail(422, "not on the order")
++                for ci in conn.execute("SELECT * FROM combo_items WHERE combo_id = ?", (ref,)).fetchall():
++                    part = conn.execute("SELECT * FROM items WHERE id = ?", (ci["item_id"],)).fetchone()
++                    if not part["available"]:
++                        fail(409, f"{part['name']} is not available")
++                    stock = conn.execute("SELECT stock FROM items WHERE id = ?", (ci["item_id"],)).fetchone()["stock"]
++                    if stock is not None and stock < ln["qty"]:
++                        fail(409, "not enough stock")
++                    conn.execute("UPDATE items SET stock = stock + ? WHERE id = ?", (ln["qty"], ci["item_id"]))
++        keep = _kept_cost(lines, order["refunds"])
++        kept_subtotal = _kept_subtotal(lines, order["refunds"])
++        at = now(request)
++        refund_amount = parse_money(order["total"]) - _refunded_total(order["refunds"]) - keep
++        if refund_amount < 0:
++            refund_amount = Decimal("0.00")
++        conn.execute(
++            "INSERT INTO refunds (order_id, amount, lines, method) VALUES (?,?,?,?)",
++            (payload["order_id"], str(refund_amount), json.dumps(lines), payload["method"]))
++        conn.execute("UPDATE orders SET refunded = ? WHERE id = ?", (fmt(refund_amount), payload["order_id"]))
++        return {"id": payload["order_id"], "order_id": payload["order_id"], "amount": fmt(refund_amount), "lines": json.dumps(lines), "method": payload["method"]}
++
++
++def _refunded_so_far(order_refunds, item_id, combo_id):
++    qty = 0
++    for r in order_refunds:
++        for ln in r:
++            if ln["combo_id"] == combo_id:
++                qty += ln["qty"]
++            elif ln["item_id"] == item_id and ln["combo_id"] is None:
++                qty += ln["qty"]
++    return qty
++
++
++def _kept_subtotal(lines, order_refunds):
++    subtotal = Decimal("0.00")
++    for ln in lines:
++        if ln["item_id"] is not None:
++            unit = None
++            ols = order_lines_for_order(lines, order_refunds, ln["item_id"])
++        ...
++    return subtotal
++
++
++def _kept_cost(lines, order_refunds):
++    at = now(None)
++    subtotal = Decimal("0.00")
++    for ln in lines:
++        if ln["item_id"] is not None:
++            ols = [o["line_total"] for o in ...]
++    return subtotal - ...
++
++
++def _kept_lines_for_order(lines, order_refunds):
++    """Return the order_lines matching each request line, at their unit prices."""
++    out = []
++    for ln in lines:
++        if ln["item_id"] is not None:
++            ols = [o for o in order_lines_for_order(order_refunds, ln["item_id"])]
++            # o["line_total"] is stored... actually unit_price from the line
++    return out
++
++
++def order_lines_for_order(order_refunds, item_id=None, combo_id=None):
++    if item_id is not None:
++        return [o for o in order_lines if (o["item_id"] == item_id and o["combo_id"] is None)]
++    if combo_id is not None:
++        return [o for o in order_lines if (o["item_id"] is None and o["combo_id"] == combo_id)]
++    return []
++
++
+ def get_order(request: Request, order_id: int):
+     outlet_id = outlet_of(request)
+     with db(request).transaction() as conn:
+@@ -115,3 +259,5 @@ def get_order(request: Request, order_id: int):
+ 
+ add_routes(router, "/orders", create_order, ["POST"], 201)
+ add_routes(router, "/orders/{order_id}", get_order, ["GET"])
++add_routes(router, "/orders/{order_id}/payments", create_payment, ["POST"], 201)
++add_routes(router, "/orders/{order_id}/refunds", create_refund, ["POST"], 201)

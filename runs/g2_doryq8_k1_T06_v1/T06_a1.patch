@@ -1,0 +1,78 @@
+7343b86060ca587c6fc711fddaee653deacb55c2 T06 attempt 1
+
+diff --git a/cafe/orders.py b/cafe/orders.py
+index 04b28c2..a83b77f 100644
+--- a/cafe/orders.py
++++ b/cafe/orders.py
+@@ -1,12 +1,16 @@
+ """Orders and bills (T02), coupons (T03), stock (T04), outlets (T07), combos (T08), payments view (T09)."""
+ from collections import defaultdict
++from datetime import date as _date
+ from decimal import Decimal
+ 
++from typing import Optional
++
+ from fastapi import APIRouter, Body, Request
+ 
+ from .billing import BillError, compute
+-from .common import add_routes, db, fail, int_field, iso, now
++from .common import add_routes, db, fail, int_field, iso, now, parse_dt
+ from .money import fmt, parse_money
++from zoneinfo import ZoneInfo
+ 
+ router = APIRouter()
+ 
+@@ -96,3 +100,53 @@ def get_order(request: Request, order_id: int):
+ 
+ add_routes(router, "/orders", create_order, ["POST"], 201)
+ add_routes(router, "/orders/{order_id}", get_order, ["GET"])
++
++
++def daily(request: Request, date: Optional[str] = None):
++    if date is None:
++        fail(422, "a date is required")
++    try:
++        day = _date.fromisoformat(date)
++    except ValueError:
++        fail(422, "a date must be YYYY-MM-DD")
++    with db(request).transaction() as conn:
++        ny = ZoneInfo("America/New_York")
++        by_hour = [{"hour": h, "orders": 0, "sales": Decimal("0.00")} for h in range(24)]
++        item_sales = defaultdict(Decimal)
++        item_qty = defaultdict(int)
++        item_names = {}
++        sales = Decimal("0.00")
++        orders_count = 0
++        orders = conn.execute("SELECT * FROM orders").fetchall()
++        for o in orders:
++            created = parse_dt(o["created_at"])
++            ny_dt = created.astimezone(ny)
++            hour = ny_dt.hour
++            orders_count += 1
++            sales += Decimal(o["total"])
++            by_hour[hour]["orders"] += 1
++            by_hour[hour]["sales"] += Decimal(o["total"])
++            lines = conn.execute("SELECT * FROM order_lines WHERE order_id = ?", (o["id"],)).fetchall()
++            for ln in lines:
++                item_sales[ln["item_id"]] += Decimal(ln["line_total"])
++                item_qty[ln["item_id"]] += ln["qty"]
++                item_names[ln["item_id"]] = ln["name"]
++        by_item = []
++        for iid in sorted(item_sales):
++            by_item.append({
++                "item_id": iid,
++                "name": item_names[iid],
++                "qty": item_qty[iid],
++                "sales": fmt(item_sales[iid]),
++            })
++        return {
++            "date": date,
++            "timezone": "America/New_York",
++            "orders": orders_count,
++            "sales": fmt(sales),
++            "by_item": by_item,
++            "by_hour": [{"hour": h, "orders": by_hour[h]["orders"], "sales": fmt(by_hour[h]["sales"])} for h in range(24)],
++        }
++
++
++add_routes(router, "/reports/daily", daily, ["GET"], 200)

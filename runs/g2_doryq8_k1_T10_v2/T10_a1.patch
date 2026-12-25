@@ -1,0 +1,79 @@
+c98d294f207f297a754fd153d0d7fa071678905c T10 attempt 1
+
+diff --git a/cafe/db.py b/cafe/db.py
+index 50ca14f..12bddcb 100644
+--- a/cafe/db.py
++++ b/cafe/db.py
+@@ -26,7 +26,8 @@ SCHEMA = [
+         combo_id INTEGER NOT NULL REFERENCES combos(id), item_id INTEGER NOT NULL, qty INTEGER NOT NULL)""",
+     """CREATE TABLE IF NOT EXISTS payments (
+         id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL REFERENCES orders(id),
+-        method TEXT NOT NULL, amount TEXT NOT NULL, created_at TEXT NOT NULL)""",
++        method TEXT NOT NULL, amount TEXT NOT NULL, created_at TEXT NOT NULL,
++        idempotency_key TEXT, body TEXT)""",
+     """CREATE TABLE IF NOT EXISTS refunds (
+         id INTEGER PRIMARY KEY AUTOINCREMENT, order_id INTEGER NOT NULL REFERENCES orders(id),
+         method TEXT NOT NULL, amount TEXT NOT NULL, created_at TEXT NOT NULL)""",
+@@ -43,6 +44,8 @@ ADDED_COLUMNS = [
+     ("items", "outlet_id", "INTEGER NOT NULL DEFAULT 1"),
+     ("orders", "outlet_id", "INTEGER NOT NULL DEFAULT 1"),
+     ("order_lines", "combo_id", "INTEGER"),
++    ("payments", "idempotency_key", "TEXT"),
++    ("payments", "body", "TEXT"),
+ ]
+ 
+ 
+diff --git a/cafe/payments.py b/cafe/payments.py
+index cd80615..26d1ed9 100644
+--- a/cafe/payments.py
++++ b/cafe/payments.py
+@@ -10,6 +10,7 @@ from .orders import find_order
+ 
+ router = APIRouter()
+ METHODS = ("card", "cash")
++BODY_KEY = "body"
+ 
+ 
+ def paid_so_far(conn, order_id: int) -> Decimal:
+@@ -17,7 +18,7 @@ def paid_so_far(conn, order_id: int) -> Decimal:
+                Decimal("0.00"))
+ 
+ 
+-def _pay(conn, order_id: int, payload: dict, at) -> dict:
++def _pay(conn, order_id: int, payload: dict, at, key: str = None) -> dict:
+     order = conn.execute("SELECT * FROM orders WHERE id = ?", (order_id,)).fetchone()
+     method = payload.get("method")
+     if method not in METHODS:
+@@ -28,16 +29,29 @@ def _pay(conn, order_id: int, payload: dict, at) -> dict:
+         fail(409, "order is already paid")
+     if amount > due:
+         fail(409, "amount is more than what is due")
+-    cur = conn.execute("INSERT INTO payments (order_id, method, amount, created_at) VALUES (?,?,?,?)",
+-                       (order_id, method, fmt(amount), iso(at)))
++    cur = conn.execute("INSERT INTO payments (order_id, method, amount, created_at, idempotency_key, body) VALUES (?,?,?,?,?,?)",
++                       (order_id, method, fmt(amount), iso(at), key, payload.get("body")))
+     return {"id": cur.lastrowid, "order_id": order_id, "method": method, "amount": fmt(amount)}
+ 
+ 
+ def create_payment(request: Request, order_id: int, payload: dict = Body(...)):
+     outlet_id = outlet_of(request)
++    key = request.headers.get("Idempotency-Key")
+     with db(request).transaction() as conn:
+         find_order(conn, order_id, outlet_id)
+-        return _pay(conn, order_id, payload, now(request))
++        existing = conn.execute(
++            "SELECT * FROM payments WHERE idempotency_key = ? AND order_id = ?",
++            (key, order_id)).fetchone()
++        if existing:
++            if payload.get("body") != existing["body"]:
++                fail(409, "a request with that idempotency key is not idempotent")
++            return {"id": existing["id"], "order_id": order_id, "method": existing["method"], "amount": existing["amount"]}
++        if key is not None:
++            other = conn.execute(
++                "SELECT * FROM payments WHERE idempotency_key = ?", (key,)).fetchone()
++            if other:
++                fail(409, "a request with that idempotency key is not idempotent")
++        return _pay(conn, order_id, payload, now(request), key=key)
+ 
+ 
+ def create_refund(request: Request, order_id: int, payload: dict = Body(...)):

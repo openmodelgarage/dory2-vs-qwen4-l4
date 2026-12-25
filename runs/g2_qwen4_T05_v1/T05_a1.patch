@@ -1,0 +1,64 @@
+62a9788fc0283f6eaec3a091c45faebdaf005b3b T05 attempt 1
+
+diff --git a/NOTES.md b/NOTES.md
+new file mode 100644
+index 0000000..de134e0
+--- /dev/null
++++ b/NOTES.md
+@@ -0,0 +1,8 @@
++# Notes
++
++- T05 (bill off by a cent): `cafe/money.py` multiplied tax in a `Context(prec=5)`, so `200.09 * 5%`
++  became `10.005` (5 sig digits) and then `10.01` instead of `10.00` — double rounding. Fixed by
++  `exact_product()` (context precision = sum of the two coefficients' digit counts, so the product is
++  exact) followed by a single `round_cent()` half-up. Verified against exact `Fraction` rounding for
++  every cent amount 0..2000.00 and several other rates.
++- Rule for money: never round twice. Compute exactly, round once to the cent with `ROUND_HALF_UP`.
+\ No newline at end of file
+diff --git a/cafe/money.py b/cafe/money.py
+index a4155ee..e2bfaf0 100644
+--- a/cafe/money.py
++++ b/cafe/money.py
+@@ -2,15 +2,11 @@
+ 
+ Amounts are Decimal dollars with two decimals (cents). In JSON, money is a string such as "4.50".
+ """
+-from decimal import ROUND_HALF_UP, Context, Decimal, InvalidOperation
++from decimal import ROUND_HALF_UP, Context, Decimal, InvalidOperation, localcontext
+ 
+ CENT = Decimal("0.01")
+ TAX_RATE = Decimal("0.05")  # 5% sales tax on food and drink
+ 
+-# Arithmetic context for the till: half-up rounding like a shop receipt.
+-# Five significant digits is plenty for a coffee shop.
+-TILL = Context(prec=5, rounding=ROUND_HALF_UP)
+-
+ 
+ def parse_money(value) -> Decimal:
+     """Parse a price from JSON ("4.50", "4.5", 4.5, 4). Raises ValueError if it is not a valid amount
+@@ -32,10 +28,23 @@ def round_cent(amount: Decimal) -> Decimal:
+     return amount.quantize(CENT, rounding=ROUND_HALF_UP)
+ 
+ 
++def exact_product(a: Decimal, b: Decimal) -> Decimal:
++    """a * b with no rounding at all: the context carries every digit the exact product needs.
++
++    The coefficient of a product has at most as many digits as the two coefficients together, so this
++    precision is always enough and the product comes out exact.
++    """
++    digits = len(a.as_tuple().digits) + len(b.as_tuple().digits)
++    with localcontext(Context(prec=digits, rounding=ROUND_HALF_UP)):
++        return a * b
++
++
+ def tax_on(taxable: Decimal, rate: Decimal = TAX_RATE) -> Decimal:
+     """Sales tax on an amount, rounded to the cent."""
+-    return round_cent(TILL.multiply(taxable, rate))
+-    # Exact product first, then a single half-up rounding to the cent. (A limited-precision context
++    # Exact product first, then a single half-up rounding to the cent. Rounding the product to a few
++    # digits before rounding to the cent rounds twice, and the second rounding can tip a value that is
++    # below a half-cent up to the next cent: 200.09 at 5% is 10.0045, so the tax is 10.00, not 10.01.
++    return round_cent(exact_product(taxable, rate))
+ 
+ 
+ def fmt(amount: Decimal) -> str:

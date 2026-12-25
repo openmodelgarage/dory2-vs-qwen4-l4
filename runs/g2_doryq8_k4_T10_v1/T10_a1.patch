@@ -1,0 +1,70 @@
+1ab395ea52ea9a348b7c7f431e1fdcbeed418849 T10 attempt 1
+
+diff --git a/cafe/orders.py b/cafe/orders.py
+index aeeeb46..e110f5e 100644
+--- a/cafe/orders.py
++++ b/cafe/orders.py
+@@ -94,8 +94,10 @@ def create_order(request: Request, payload: dict = Body(...)):
+             need[item["id"]] += qty
+             priced.append((item["id"], None, item["name"], parse_money(item["price"]), qty))
+         for item_id, qty in need.items():
+-            stock = conn.execute("SELECT stock FROM items WHERE id = ?", (item_id,)).fetchone()["stock"]
+-            if stock is not None and stock < qty:
++            cur = conn.execute(
++                "UPDATE items SET stock = stock - ? WHERE id = ? AND (stock IS NULL OR stock >= ?)",
++                (qty, item_id, qty))
++            if cur.rowcount == 0:
+                 fail(409, "not enough stock")
+         coupon = None
+         if code is not None:
+@@ -114,8 +116,6 @@ def create_order(request: Request, payload: dict = Body(...)):
+         for item_id, combo_id, name, unit, qty in priced:
+             conn.execute("INSERT INTO order_lines (order_id, item_id, combo_id, name, qty, unit_price, line_total) VALUES (?,?,?,?,?,?,?)",
+                          (order_id, item_id, combo_id, name, qty, fmt(unit), fmt(unit * qty)))
+-        for item_id, qty in need.items():
+-            conn.execute("UPDATE items SET stock = stock - ? WHERE id = ? AND stock IS NOT NULL", (qty, item_id))
+         return order_out(conn, order_id)
+ 
+ 
+diff --git a/cafe/payments.py b/cafe/payments.py
+index cd80615..51df7a3 100644
+--- a/cafe/payments.py
++++ b/cafe/payments.py
+@@ -1,4 +1,5 @@
+ """Split payments and refunds (T09); idempotent payments (T10)."""
++import json
+ from decimal import Decimal
+ 
+ from fastapi import APIRouter, Body, Request
+@@ -35,9 +36,30 @@ def _pay(conn, order_id: int, payload: dict, at) -> dict:
+ 
+ def create_payment(request: Request, order_id: int, payload: dict = Body(...)):
+     outlet_id = outlet_of(request)
++    key = request.headers.get("Idempotency-Key")
+     with db(request).transaction() as conn:
+         find_order(conn, order_id, outlet_id)
+-        return _pay(conn, order_id, payload, now(request))
++        if key:
++            rec = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
++            if rec is not None:
++                stored = json.loads(rec["value"])
++                if stored.get("order_id") != order_id:
++                    fail(409, "idempotency key is for another order")
++                if stored.get("payload") != json.dumps(payload, sort_keys=True):
++                    fail(409, "idempotency key is for a different request")
++                if stored.get("payment_id"):
++                    p = conn.execute("SELECT * FROM payments WHERE id = ?", (stored["payment_id"],)).fetchone()
++                    return {"id": p["id"], "order_id": p["order_id"], "method": p["method"], "amount": p["amount"]}
++                fail(409, "payment is still being processed")
++            conn.execute("INSERT INTO meta (key, value) VALUES (?, ?)",
++                         (key, json.dumps({"order_id": order_id, "payload": json.dumps(payload, sort_keys=True),
++                                           "payment_id": None})))
++        result = _pay(conn, order_id, payload, now(request))
++        if key:
++            conn.execute("UPDATE meta SET value = ? WHERE key = ?",
++                         (json.dumps({"order_id": order_id, "payload": json.dumps(payload, sort_keys=True),
++                                       "payment_id": result["id"]}), key))
++        return result
+ 
+ 
+ def create_refund(request: Request, order_id: int, payload: dict = Body(...)):

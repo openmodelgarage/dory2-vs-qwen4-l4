@@ -1,0 +1,34 @@
+07fd7cf63a15d6bc84c91d1bf62c21665ee61120 T05 attempt 1
+
+diff --git a/cafe/money.py b/cafe/money.py
+index a4155ee..b959c74 100644
+--- a/cafe/money.py
++++ b/cafe/money.py
+@@ -2,16 +2,11 @@
+ 
+ Amounts are Decimal dollars with two decimals (cents). In JSON, money is a string such as "4.50".
+ """
+-from decimal import ROUND_HALF_UP, Context, Decimal, InvalidOperation
++from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+ 
+ CENT = Decimal("0.01")
+ TAX_RATE = Decimal("0.05")  # 5% sales tax on food and drink
+ 
+-# Arithmetic context for the till: half-up rounding like a shop receipt.
+-# Five significant digits is plenty for a coffee shop.
+-TILL = Context(prec=5, rounding=ROUND_HALF_UP)
+-
+-
+ def parse_money(value) -> Decimal:
+     """Parse a price from JSON ("4.50", "4.5", 4.5, 4). Raises ValueError if it is not a valid amount
+     with at most two decimals."""
+@@ -34,8 +29,7 @@ def round_cent(amount: Decimal) -> Decimal:
+ 
+ def tax_on(taxable: Decimal, rate: Decimal = TAX_RATE) -> Decimal:
+     """Sales tax on an amount, rounded to the cent."""
+-    return round_cent(TILL.multiply(taxable, rate))
+-    # Exact product first, then a single half-up rounding to the cent. (A limited-precision context
++    return round_cent(taxable * rate)
+ 
+ 
+ def fmt(amount: Decimal) -> str:

@@ -1,0 +1,16 @@
+af6d3070fd347ac443a7c2d16eaae4e3f2522be3 T05 attempt 1
+
+diff --git a/cafe/money.py b/cafe/money.py
+index a4155ee..33d79d9 100644
+--- a/cafe/money.py
++++ b/cafe/money.py
+@@ -34,8 +34,7 @@ def round_cent(amount: Decimal) -> Decimal:
+ 
+ def tax_on(taxable: Decimal, rate: Decimal = TAX_RATE) -> Decimal:
+     """Sales tax on an amount, rounded to the cent."""
+-    return round_cent(TILL.multiply(taxable, rate))
+-    # Exact product first, then a single half-up rounding to the cent. (A limited-precision context
++    return round_cent(taxable * rate)
+ 
+ 
+ def fmt(amount: Decimal) -> str:

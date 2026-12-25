@@ -1,0 +1,49 @@
+7f9face3a86ab0efbb3b4bc1eb3e74931930e7df T07 attempt 2
+
+diff --git a/cafe/menu.py b/cafe/menu.py
+index becb2d8..86bffb7 100644
+--- a/cafe/menu.py
++++ b/cafe/menu.py
+@@ -1,7 +1,7 @@
+ """Menu items (T01), stock (T04), per outlet (T07)."""
+ from fastapi import APIRouter, Body, Request
+ 
+-from .common import add_routes, db, fail, int_field, money_field, name_field
++from .common import add_routes, db, fail, int_field, money_field, name_field, require_outlet
+ from .money import fmt, parse_money
+ 
+ router = APIRouter()
+diff --git a/cafe/orders.py b/cafe/orders.py
+index 0e2d1f9..2a86166 100644
+--- a/cafe/orders.py
++++ b/cafe/orders.py
+@@ -5,7 +5,7 @@ from decimal import Decimal
+ from fastapi import APIRouter, Body, Request
+ 
+ from .billing import BillError, compute
+-from .common import add_routes, db, fail, int_field, iso, now
++from .common import add_routes, db, fail, int_field, iso, now, require_outlet
+ from .money import fmt, parse_money
+ 
+ router = APIRouter()
+diff --git a/cafe/reports.py b/cafe/reports.py
+index 359efde..7713f7b 100644
+--- a/cafe/reports.py
++++ b/cafe/reports.py
+@@ -6,7 +6,7 @@ from decimal import Decimal
+ 
+ from fastapi import APIRouter, Request
+ 
+-from .common import add_routes, db, fail, parse_dt
++from .common import add_routes, db, fail, parse_dt, require_outlet
+ from .money import fmt, parse_money
+ 
+ router = APIRouter()
+@@ -26,6 +26,7 @@ def daily(request: Request, date: str | None = None, outlet_id: int = 1):
+     hours = [{"orders": 0, "sales": ZERO} for _ in range(24)]
+     item_qty, item_sales = defaultdict(int), defaultdict(lambda: ZERO)
+     with db(request).transaction() as conn:
++        require_outlet(conn, outlet_id)
+         orders = conn.execute("SELECT * FROM orders WHERE outlet_id = ? ORDER BY id", (outlet_id,)).fetchall()
+         for o in orders:
+             at = parse_dt(o["created_at"])
